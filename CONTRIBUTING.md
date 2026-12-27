@@ -1,0 +1,36 @@
+# Contributing
+
+## Run the tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests need only Python and Git. They create temporary repositories and do not use the
+network. CI runs the same command on Python 3.9 and 3.12.
+
+## Scripts
+
+- Use the standard library only, and keep the code working on Python 3.9. `dedupe_ledger.py` is
+  copied into other repositories and run there, so it cannot assume that anything else is installed.
+- Put the reason for a design decision in the docstring next to the code it explains. The scripts
+  are read in the repositories they were copied to, where `docs/` does not exist.
+- Update the tests together with the behavior they describe.
+
+## Documents
+
+- Write documents, code comments and commit messages in English. The trigger phrases in the
+  `description` of `SKILL.md` and test data for non-ASCII input are the exceptions.
+- When you change a step of the procedure, check that the three documents in
+  `skills/dedupe-refactor/` still agree:
+  - `SKILL.md`: the manual procedure and the criteria for duplication
+  - `nightly.md`: the unattended procedure, which refers to those criteria
+  - `README.md`: the guide for people
+- Give every guardrail its reason, in a sentence or two. "Do not do X" without a reason gets
+  relaxed later by someone who means well.
+- When a measurement or an incident is that reason, keep the date and the numbers, but describe the
+  project by size and kind ("a TypeScript monorepo of about 73,000 lines"). Do not write the names
+  of private repositories, projects or people, or local paths. The numbers support the rule; the
+  names do not.
+- Record the course of larger decisions, including the alternatives that were rejected, in
+  [docs/design.md](docs/design.md).
