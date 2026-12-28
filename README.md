@@ -104,7 +104,10 @@ python3 "$SETUP" --update               # replace the copied files after review
 
 Supply `--base <branch>` if the default cannot be inferred. Check it before committing.
 `--update` leaves your config and ledger alone, and refuses to overwrite copied files that were
-edited by hand.
+edited by hand, including a retired runbook. An edited copy blocks the entire update.
+For an older deployment, [stop the old schedule and review pending decisions](skills/dedupe-refactor/README.md#upgrading-a-deployment-that-had-unattended-runs)
+before updating. Setup bundles the [ledger steps](skills/dedupe-refactor/references/ledger.md)
+into the deployed procedure so readers need no separate checkout.
 
 The script does not commit or push. It prints the remaining steps.
 
@@ -125,7 +128,8 @@ python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority
   of independent implementations before and after, including the shared definition.
   Include its file and symbol, why the sites must change together, and checks with results.
 - A maintainer [records the merged change](skills/dedupe-refactor/README.md#receiving-outside-contributions).
-  If the list is empty, propose a new rule with examples and tests. AI tools are optional.
+  Scheduled issue assignees follow the same code-only rules. If the list is empty,
+  propose a new rule with examples and tests. AI tools are optional.
 
 ## Safety
 

@@ -25,9 +25,9 @@ network. CI runs the same command on Python 3.9 and 3.12.
 
 - Write documents, code comments and commit messages in English. The trigger phrases in the
   `description` of `SKILL.md` and test data for non-ASCII input are the exceptions.
-- When you change a step of the procedure, check that the three documents in
+- When you change a step of the procedure, check that the procedure and guides in
   `skills/dedupe-refactor/` still agree:
-  - `SKILL.md`: the procedure and the criteria for duplication
+  - `SKILL.md` and `references/ledger.md`: procedure and criteria, bundled into `procedure.md`
   - `README.md`: the guide for people
   - `templates/deployed-readme.md`: the guide placed in target repositories (a test checks that
     every command it shows is one the ledger script accepts)

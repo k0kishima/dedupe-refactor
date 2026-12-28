@@ -295,6 +295,15 @@ class LedgerSetupTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual((self.target / "ledger.py").read_text(), "print('v1')\n")
 
+    def test_deployed_procedure_includes_the_standalone_ledger_steps(self):
+        text = ledger_setup.generic_contents(REAL_SKILL)["procedure.md"]
+        reference = (REAL_SKILL / "references/ledger.md").read_text()
+        self.assertIn(reference, text)
+        self.assertEqual(text.count("## Running in a repository that has a ledger"), 1)
+        self.assertNotIn("references/ledger.md", text)
+        for command in ("preflight --continue", "rebind", "unlink-recurrence", "record-run"):
+            self.assertIn(command, text)
+
     def test_procedure_drops_only_the_leading_frontmatter(self) -> None:
         self.run_setup()
         text = (self.target / "procedure.md").read_text(encoding="utf-8")
@@ -341,7 +350,7 @@ class LedgerSetupTest(unittest.TestCase):
         # document still tells the agent to run fails only when someone follows it
         parser = dedupe_ledger.build_parser()
         known = set(next(a for a in parser._actions if a.dest == "command").choices)
-        for path in (REAL_SKILL / "SKILL.md", REAL_SKILL / "README.md",
+        for path in (REAL_SKILL / "SKILL.md", REAL_SKILL / "references/ledger.md", REAL_SKILL / "README.md",
                      REAL_TEMPLATES / "deployed-readme.md", REAL_SKILL.parents[1] / "README.md"):
             text = path.read_text(encoding="utf-8")
             named = set(re.findall(r"(?:`|dedupe/)ledger\.py ([a-z][a-z-]+)", text))

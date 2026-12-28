@@ -12,7 +12,7 @@ travel with the code and are reviewed like it):
 
   Generic files (copied from the skill; `--update` replaces them)
     ledger.py     <- scripts/dedupe_ledger.py
-    procedure.md  <- SKILL.md without its leading frontmatter
+    procedure.md  <- SKILL.md body with the ledger procedure included
     README.md     <- templates/deployed-readme.md
     LICENSE       <- LICENSE
     vendor.json   where the copies came from: public URL, version, commit, date, license, and the
@@ -160,6 +160,15 @@ def generic_contents(skill_dir: Path) -> dict[str, str]:
         text = p.read_text(encoding="utf-8")
         if name == "procedure.md":
             text = strip_frontmatter(text)
+            # The installed skill loads details on demand. A deployed checkout has
+            # no skill directory, so keep the same instructions in one local file.
+            link = "[ledger procedure](references/ledger.md)"
+            if link in text:
+                reference = skill_dir / "references/ledger.md"
+                if not reference.is_file():
+                    raise SystemExit(f"missing ledger procedure: {reference}")
+                text = text.replace(link, "ledger procedure below")
+                text = text.rstrip() + "\n\n" + reference.read_text(encoding="utf-8")
         out[name] = text
     if missing:
         raise SystemExit(f"skill files not found: {missing}")
