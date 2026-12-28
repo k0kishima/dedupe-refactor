@@ -31,7 +31,8 @@ State needed only during a run (run ID, base SHA, reconcile results, measurement
 Git directory (`git rev-parse --git-path dedupe-run.json`), so the working tree stays clean and
 the file is private to the checkout. `DEDUPE_STATE_DIR` overrides the location. The state belongs
 to the branch `preflight` ran on and has no time limit: a run that waits days for approval is still
-the same run. It ends when `record-run` records it.
+the same run. A ledger edit also carries a temporary pendingRun checkpoint to recover that run
+after a clone. record-run removes the checkpoint. Only the local state stores detector evidence.
 
 The ledger holds three kinds of records (schema 3):
     Item D-0001     A candidate for consolidation. It has a priority, a resolution approach and an
@@ -303,6 +304,9 @@ class Context:
             raise EnvError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
         return proc
 
+    def branch(self) -> str:
+        return self.git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip()
+
     def is_ancestor(self, sha: str, of: str = "HEAD") -> bool:
         return self.git("merge-base", "--is-ancestor", sha, of, check=False).returncode == 0
 
@@ -328,8 +332,8 @@ class Context:
         return self._ledger
 
     def load_ledger(self) -> dict:
-        if not self.ledger_path.exists():
-            return empty_ledger()
+        if not self.ledger_path.is_file():
+            raise EnvError("ledger.json is missing; restore the tracked file or use ledger_setup.py for a new deployment")
         try:
             data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
@@ -340,6 +344,25 @@ class Context:
         return normalize_ledger(data)
 
     def save_ledger(self) -> bool:
+        """Keep a portable checkpoint only while the ledger has unfinished edits.
+
+        A new clone loses the checkout's state. Persist identity, reconciliation and scan
+        facts alongside those edits, never machine paths or detector evidence. An old
+        checkout must not silently attribute edits to a date or another run.
+        """
+        state = self.fresh_state()
+        pending = self.ledger.get("pendingRun")
+        if pending is not None and (not isinstance(pending, dict) or not state
+                                    or pending.get("runId") != state["runId"]):
+            raise EnvError("unfinished ledger edits: use preflight --continue on the original branch")
+        if state:
+            checkpoint = {key: state[key] for key in (
+                "runId", "branch", "baseBranch", "baseSha", "startedAt", "reconcile")}
+            checkpoint["scanned"] = state.get("scanned")
+            checkpoint["changedFiles"] = state["scan"]["changedFiles"]
+            checkpoint["since"] = state["scan"]["since"]
+            checkpoint["scanHead"] = state["scanHead"]
+            self.ledger["pendingRun"] = checkpoint
         return write_if_changed(self.ledger_path, dump_json(self.ledger))
 
     # --- Run state
@@ -354,6 +377,8 @@ class Context:
             override = state_dir()
             proc = None if override else self.git("rev-parse", "--git-path", "dedupe-run.json", check=False)
             if override:
+                if not Path(override).is_absolute():
+                    raise EnvError("DEDUPE_STATE_DIR must be an absolute path outside the working tree")
                 self._state_path = Path(override) / f"dedupe-run-{digest}.json"
             elif proc.returncode == 0 and proc.stdout.strip():
                 self._state_path = (self.root / proc.stdout.strip()).resolve()
@@ -392,7 +417,7 @@ class Context:
             state = self.state
             fresh = None
             if state and state.get("runId") and state.get("baseSha") and not state.get("recorded"):
-                current = self.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+                current = self.branch()
                 if state.get("branch") == current and self.is_ancestor(state["baseSha"]):
                     fresh = state
             self._fresh = fresh
@@ -483,6 +508,20 @@ def validate_ledger(ledger: dict) -> list:
     if ledger.get("schema") != LEDGER_SCHEMA:
         errors.append(f"ledger.schema must be {LEDGER_SCHEMA} (this ledger.py can read "
                       f"{' / '.join(map(str, (*UPGRADABLE_SCHEMAS, LEDGER_SCHEMA)))})")
+    if "pendingRun" in ledger:
+        p = ledger["pendingRun"]
+        if not (isinstance(p, dict)
+                and all(isinstance(p.get(k), str) and p[k] for k in
+                        ("branch", "baseBranch", "startedAt", "runId", "baseSha"))
+                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", p["baseSha"])
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{12}", p["runId"])
+                and all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{7,64}", sha)
+                        for sha in (p.get("scanHead"), p.get("since") or p["baseSha"]))
+                and p.get("scanned") in (None, "full", "incremental")
+                and _is_int(p.get("changedFiles"))
+                and isinstance(p.get("reconcile"), dict)
+                and all(isinstance(p["reconcile"].get(k), list) for k in ("done", "expired", "stale"))):
+            errors.append("ledger.pendingRun is invalid")
     if ledger.get("kind") != "dedupe":
         errors.append('ledger.kind must be "dedupe"')
     for key in ("nextId", "nextFindingId", "nextKeptId"):
@@ -724,9 +763,9 @@ def _allocate(records: list, wanted: str, prefix: str, next_key: str, ledger: di
 # ---------------------------------------------------------------- Scan range
 
 
-def changed_files(ctx: Context, since: str) -> list:
+def changed_files(ctx: Context, since: str, head: str = "HEAD") -> list:
     """Files changed in since..HEAD, excluding the exclude globs and the ledger directory."""
-    proc = ctx.git("diff", "--name-only", f"{since}..HEAD")
+    proc = ctx.git("diff", "--name-only", f"{since}..{head}")
     excludes = list(ctx.config["scan"]["exclude"])
     ledger_prefix = f"{ctx.rel_dir}/" if ctx.rel_dir else None
     files = []
@@ -779,19 +818,17 @@ def full_scan_reasons(ctx: Context, ledger: dict, changed: int | None) -> list:
 # ---------------------------------------------------------------- Commands
 
 
-def work_base_sha(ctx: Context, base_branch: str, current: str) -> str:
-    """Check the starting point of a run and return the SHA at the tip of the base branch.
+def base_ref(ctx: Context, base_branch: str) -> str:
+    """A clone of a topic branch may have only origin's tracking ref for the base."""
+    for ref in (f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"):
+        if ctx.git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
+            return ref
+    raise EnvError(f"missing {base_branch} and origin/{base_branch}; fetch and verify the base first")
 
-    The work branch must be cut from the latest base and its ledger must still match the base.
-    Reconcile step R1 treats `pr-open` items in this ledger as having reached the base and marks
-    them `done`, so if the work branch already set items to `pr-open`, unmerged items would be
-    mistaken for adopted ones.
-    """
-    proc = ctx.git("rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}^{{commit}}",
-                   check=False)
-    base_sha = proc.stdout.strip()
-    if proc.returncode != 0 or not base_sha:
-        raise EnvError(f"the base branch {base_branch} does not exist")
+
+def work_base_sha(ctx: Context, base_branch: str, current: str) -> str:
+    """Only reconcile the base ledger. A work branch's own pr-open entries are unmerged."""
+    base_sha = ctx.git("rev-parse", base_ref(ctx, base_branch)).stdout.strip()
     if not ctx.is_ancestor(base_sha):
         raise EnvError(f"the work branch {current} is not cut from the latest {base_branch} commit")
     if ctx.git("diff", "--quiet", base_sha, "HEAD", "--", ctx.rel("ledger.json"),
@@ -818,37 +855,58 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
     if errors:
         raise EnvError("validation failed: " + "; ".join(errors))
     base_branch = config["baseBranch"]
-    current = ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    current = ctx.branch()
+    if not current or current == base_branch:
+        raise UsageError("preflight requires a work branch, not the base branch or detached HEAD")
+    ledger = ctx.ledger
+    pending = ledger.get("pendingRun")
     resumed = bool(args.resume)
+    state = ctx.fresh_state()
+    if ctx.state and not ctx.state.get("recorded") and not args.restart:
+        if not state or not resumed:
+            raise EnvError("an unfinished run exists: use preflight --continue on its branch, "
+                           "or --restart on a clean branch to discard local state")
     if resumed:
-        if current == base_branch:
-            raise UsageError("--continue reopens a run on a work branch, not on the base branch")
-        proc = ctx.git("merge-base", "HEAD", f"refs/heads/{base_branch}", check=False)
-        base_sha = proc.stdout.strip()
-        if proc.returncode != 0 or not base_sha:
-            raise EnvError(f"the work branch {current} shares no history with {base_branch}")
+        checkpoint = state or pending
+        if not checkpoint or checkpoint["branch"] != current or checkpoint["baseBranch"] != base_branch:
+            raise UsageError("no unfinished run for this branch and base")
+        run_id = checkpoint["runId"]
+        if any(row.get("runId") == run_id for row in read_runs(ctx)):
+            raise UsageError("this run is already recorded")
+        base_sha = checkpoint["baseSha"]
+        if not ctx.is_ancestor(base_sha) or not ctx.is_ancestor(base_sha, base_ref(ctx, base_branch)):
+            raise EnvError("the original base is no longer in both histories")
+        if pending and pending["runId"] != run_id:
+            raise EnvError("checkout and ledger belong to different runs")
+        if not pending and ctx.git("diff", "--quiet", base_sha, "--", ctx.rel("ledger.json"),
+                                   check=False).returncode:
+            raise EnvError("unattributed ledger changes; restore the run checkpoint first")
+        if state:
+            emit({"runId": run_id, "branch": current, "base": {"branch": base_branch, "sha": base_sha},
+                  "backlog": backlog_counts(ledger), "scan": state["scan"], "reconcile": state["reconcile"],
+                  "ledgerChanged": False, "continued": True})
+            return 0
+        rec = checkpoint["reconcile"]
     else:
         if ctx.git("status", "--porcelain").stdout.strip():
             raise EnvError("the working tree has uncommitted changes")
         base_sha = work_base_sha(ctx, base_branch, current)
-    # A second run can start on the same day, even at the same pinned time in tests.
-    run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
-    # preflight starts a new run, so it does not carry over an old run state's runId
-    ctx._state = ctx._fresh = {"startedAt": iso(ctx.now), "runId": run_id, "branch": current,
-                               "baseSha": base_sha}
+        if pending:
+            raise EnvError("unfinished ledger edits; use preflight --continue on the original branch")
+        run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
+        ctx._fresh = {"runId": run_id}
+        rec = reconcile(ctx, ledger)
 
-    ledger = ctx.ledger
-    rec = {"done": [], "stale": [], "expired": []} if resumed else reconcile(ctx, ledger)
-
-    since = ledger["scan"].get("lastScanCommit")
+    scan_head = pending["scanHead"] if resumed else ctx.git("rev-parse", "HEAD").stdout.strip()
+    since = pending.get("since") if resumed else ledger["scan"].get("lastScanCommit")
     changed_list: list = []
     changed: int | None = None
     if since and ctx.git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0 \
             and ctx.is_ancestor(since):
-        changed_list = changed_files(ctx, since)
+        changed_list = changed_files(ctx, since, scan_head)
         changed = len(changed_list)
     full_reasons = full_scan_reasons(ctx, ledger, changed)
-    ledger_changed = ctx.save_ledger()
+    ledger_changed = not resumed and ctx.ledger_path.read_text(encoding="utf-8") != dump_json(ledger)
     ctx.changed_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.changed_path.write_text("".join(f"{p}\n" for p in changed_list), encoding="utf-8")
 
@@ -870,6 +928,7 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
     }
     state = {
         "root": str(ctx.root),
+        "scanHead": scan_head,
         "startedAt": iso(ctx.now),
         "runId": run_id,
         "branch": current,
@@ -879,7 +938,12 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         "reconcile": rec,
         "jscpd": {"before": None, "after": None},
     }
+    if resumed:
+        state.update(scanned=pending.get("scanned"), startedAt=pending["startedAt"], recovered=True)
+        state["scan"]["changedFiles"] = pending["changedFiles"]
     ctx.save_state(state)
+    if ledger_changed:
+        ctx.save_ledger()
     emit(output)
     return 0
 
@@ -1284,10 +1348,11 @@ def cmd_set_scan(ctx: Context, args: argparse.Namespace) -> int:
     if args.mode == "full":
         scan["lastFullScanAt"] = iso(ctx.now)
         scan["lastFullScanCommit"] = args.commit
-    ctx.save_ledger()
     state = ctx.fresh_state()
     if state is not None:
         state["scanned"] = args.mode
+    ctx.save_ledger()
+    if state is not None:
         ctx.save_state(state)
     emit(scan)
     return 0
@@ -1295,7 +1360,8 @@ def cmd_set_scan(ctx: Context, args: argparse.Namespace) -> int:
 
 def pr_open_items(ctx: Context) -> list:
     """Items set to pr-open in this run. Preflight reconciliation turns earlier pr-open items into done."""
-    return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"]
+    return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"
+            and i.get("updatedRun") == ctx.run_id]
 
 
 def _report_name(ctx: Context, name: str) -> str:
@@ -1664,6 +1730,12 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
         raise UsageError("this run is already recorded; start a new run with preflight")
     ledger = ctx.ledger
     run_id = ctx.run_id
+    pending = ledger.get("pendingRun")
+    if pending and pending["runId"] != run_id:
+        raise EnvError("ledger checkpoint does not belong to this run")
+    if not pending and ctx.git("diff", "--quiet", state["baseSha"], "--", ctx.rel("ledger.json"),
+                               check=False).returncode:
+        raise EnvError("unattributed ledger changes; restore the run checkpoint first")
     items = ledger["items"]
     kept = ledger["kept"]
     scan_state = state.get("scan") or {}
@@ -1673,6 +1745,7 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     row = {
         "runId": run_id,
         "mode": args.mode,
+        "recovered": state.get("recovered", False),
         "baseSha": state.get("baseSha"),
         "outcomes": outcomes(items, run_id),
         "cloneMatching": CLONE_MATCHING,
@@ -1712,6 +1785,9 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     with ctx.runs_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     # The run is over: later commands must not be attributed to it or reuse its clone evidence
+    if pending:
+        del ledger["pendingRun"]
+        write_if_changed(ctx.ledger_path, dump_json(ledger))
     state["recorded"] = True
     ctx.save_state(state)
     emit(row)
@@ -1776,7 +1852,10 @@ def build_parser() -> argparse.ArgumentParser:
     # Accepted and ignored: every run is manual now, and nothing contacts a hosting service
     p.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-gh", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--continue", dest="resume", action="store_true",
+    continuation = p.add_mutually_exclusive_group()
+    continuation.add_argument("--restart", action="store_true",
+                              help="discard unfinished checkout state on a clean work branch")
+    continuation.add_argument("--continue", dest="resume", action="store_true",
                    help="reopen a run on this work branch after its run state was lost (no reconciliation)")
     p.set_defaults(func=cmd_preflight)
 
