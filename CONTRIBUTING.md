@@ -1,5 +1,42 @@
 # Contributing
 
+## Report a bug or propose a change
+
+- **A bug or a question**: open an issue. Give the command you ran, its output, your Python version
+  and your operating system. Replace the names of private repositories, projects and people in the
+  output before you post it.
+- **A security problem**: do not open an issue. Follow [SECURITY.md](SECURITY.md), so that the
+  problem is not public before a fix exists.
+- **A small fix** (a typo, a wrong message, a failing case with an obvious cause): send a pull
+  request directly.
+- **A larger change** (a new command, a change to the ledger format, a change to a step of the
+  procedure): open an issue first. The script, the procedure and the guides have to agree, so a
+  change in one usually means changes in all of them, and it is cheaper to settle the direction
+  before that work. Read [docs/design.md](docs/design.md) too: it records what was tried and
+  rejected, for example unattended runs. A proposal to bring one of those back needs new evidence.
+
+One person maintains this project, so a reply can take several days.
+
+## Send a pull request
+
+1. Fork the repository and create a branch from `main`.
+2. Make one logical change per commit, and start the subject with the kind of change, as the
+   existing history does (`fix:`, `docs:`, `ci:`, `refactor:`). The commits are merged as they are,
+   so they are what the history will show.
+3. Run the tests and the checks described below.
+4. Open the pull request against `main` and fill in the template.
+
+A pull request is merged only after CI passes. It is merged with a merge commit, not squashed or
+rebased: `.git-blame-ignore-revs` lists commits by hash, and squashing or rebasing gives them new
+hashes.
+
+## License of contributions
+
+Your contribution is licensed under the [MIT License](LICENSE), the same as the rest of the
+project. There is no separate agreement to sign. Send only code and text that you have the right to
+license this way: the files under `skills/dedupe-refactor/` are copied into other people's
+repositories together with the license, so one file under other terms would affect all of them.
+
 ## Run the tests
 
 ```sh
