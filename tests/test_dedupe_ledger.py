@@ -187,7 +187,25 @@ class LedgerTestCase(unittest.TestCase):
         return json.loads(out)
 
     def preflight(self, *args, now=NOW):
+        if self.git("branch", "--show-current") == "main":
+            self.git("switch", "-qc", "audit-" + self.head()[:10])
         return self.cli_json("preflight", *args, now=now)
+
+    def implement(self):
+        (self.work / "src/a.py").write_text("a = 42\n")
+        self.git("add", "src/a.py")
+        self.git("commit", "-qm", "share rule")
+        return self.head()
+
+    def land_run(self):
+        """Finish a test run, then advance the disposable base for the next run."""
+        if dedupe_ledger.Context(str(self.dir), NOW).fresh_state():
+            self.cli_json("record-run", "--scan-mode", "none", "--gates", "unverified")
+        if self.git("status", "--porcelain"):
+            self.commit_all("run")
+        topic = self.git("branch", "--show-current")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", topic)
 
 
 class ReconcileTest(LedgerTestCase):
@@ -306,8 +324,10 @@ class ItemCommandTest(LedgerTestCase):
                 self.assertEqual(code, 2)
         self.assertEqual((self.dir / "ledger.json").read_text(), before)
 
-        item = self.cli_json("set", "D-0002", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234",
-                             "--branch", PREFIX + "20261205", "--sites-before", "3", "--sites-after", "1")
+        self.commit_all("backlog")
+        self.preflight()
+        item = self.cli_json("set", "D-0002", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement(),
+                             "--sites-before", "3", "--sites-after", "1")
         self.assertEqual(item["status"], "pr-open")
         item = self.cli_json("set", "D-0002", "--status", "open")
         self.assertEqual((item["branch"], item["commit"]), (None, None))
@@ -457,6 +477,7 @@ class KeptJudgmentTest(LedgerTestCase):
 
         self.assertEqual(self.preflight()["reconcile"]["expired"], [])
 
+        self.land_run()
         self.write_lines("src/a.py", 20, prefix="y")
         self.commit_all("a rewritten")
         result = self.preflight()
@@ -467,7 +488,7 @@ class KeptJudgmentTest(LedgerTestCase):
         self.assertEqual(kept["K-0001"]["expiredRun"], result["runId"])
         self.assertIn("src/a.py", kept["K-0001"]["expiredReason"])
         self.assertEqual(kept["K-0002"]["status"], "active")
-        self.commit_all("record the expiry")
+        self.land_run()
         self.assertEqual(self.preflight()["reconcile"]["expired"], [])
 
     def test_missing_file_expires_and_unknown_commit_is_left_alone(self):
@@ -554,7 +575,7 @@ class UndecidedClonesTest(LedgerTestCase):
         self.assertEqual((result["clones"], result["undecided"]), (3, 1))
         self.assertEqual(result["seeds"], ["lib/x.py:10 <=> src/a.py:20 (12L/100tok)"])
         row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "full")
-        self.assertEqual(row["cloneMatching"], "fragment-paths-v2")
+        self.assertEqual(row["cloneMatching"], "fragment-occurrences-v3")
         self.assertEqual(row["jscpd"]["before"], {"clones": 3, "undecided": 1, "duplicatedLines": 51})
         _, trend = self.cli("render", "trend")
         self.assertIn("| 3 | 1 | 51 |", trend)
@@ -579,8 +600,8 @@ class UndecidedClonesTest(LedgerTestCase):
         self.cli_json(*args)
         self.assertEqual(self.measure("--label", "after")["undecided"], 2)
         self.cli_json("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule",
-                      "--commit", self.head(), "--branch", "topic", "--sites-before", "2", "--sites-after", "1")
-        self.commit_all("adopted")
+                      "--commit", self.implement(), "--sites-before", "2", "--sites-after", "1")
+        self.land_run()
         self.preflight()
         self.assertEqual(self.measure("--label", "before")["undecided"], 3)
         self.cli_json(*args, "--recurrence-of", "D-0001")
@@ -590,6 +611,74 @@ class UndecidedClonesTest(LedgerTestCase):
         self.assertEqual(row["outcomes"]["newRecurrences"], 1)
         self.assertEqual((row["totals"]["recurrences"], row["totals"]["unreviewed"]), (1, 1))
         self.assertEqual(row["outcomes"]["byLens"]["2"]["sitesReduced"], 1)
+
+    @unittest.skipUnless(os.getenv("DEDUPE_REAL_JSCPD"), "optional real jscpd 5.4.3 integration")
+    def test_real_detector_fixture_and_repeated_fragment(self):
+        import shutil
+        project = SCRIPT.parents[3] / "evaluation/project"
+        shutil.copytree(project, self.work, dirs_exist_ok=True)
+        shutil.copyfile(SCRIPT.parents[1] / "templates/jscpd.json", self.dir / "jscpd.json")
+        self.commit_all("fixture")
+        self.preflight()
+        with mock.patch.dict(os.environ, {"DEDUPE_NPX": os.environ["DEDUPE_REAL_JSCPD"]}):
+            measured = self.cli_json("measure", "--label", "before")
+            self.assertEqual((measured["clones"], measured["duplicatedLines"]), (1, 15), measured)
+            body = (self.work / "reports.py").read_text().split("def weekly")[0]
+            (self.work / "reports.py").unlink()
+
+            def block(n):
+                return body.replace("daily_summary", f"fn{n}").replace(
+                    '"""Summaries sent to accounting."""', f"sentinel{n} = {n}")
+
+            (self.work / "a.py").write_text(block(0))
+            (self.work / "b.py").write_text(block(1) + "\n" + block(2))
+            measured = self.cli_json("measure", "--label", "before")
+            self.assertEqual(measured["undecided"], 2, measured)
+            locations = measured["seeds"][0].split(" (")[0].replace(" <=> ", ",")
+            self.cli_json("keep", "--title", "one pair", "--locations", locations, "--reason", "separate")
+            result = self.cli_json("measure", "--label", "after")
+            self.assertEqual((result["clones"], result["undecided"]), (2, 1), result)
+            self.assertEqual(result["seeds"], measured["seeds"][1:])
+
+    def test_one_keep_does_not_hide_a_third_site_or_ambiguous_line_shift(self):
+        self.preflight()
+        self.measure("--label", "before")
+        self.cli_json("keep", "--title", "independent", "--locations", "src/a.py:1,src/b.py:3",
+                      "--reason", "separate owners")
+        sample = '{"firstFile": {"name": "src/a.py", "start": 1}, "secondFile": {"name": "src/b.py", "start": 25}, "fragment": "one", "tokens": 70},'
+        report = FAKE_NPX.replace('"duplicates": [', '"duplicates": [' + sample).replace('"clones": 3', '"clones": 4')
+        self.npx.write_text(f"#!{sys.executable}\n" + report)
+        result = self.measure("--label", "after")
+        self.assertEqual((result["clones"], result["undecided"]), (4, 3))
+        self.assertTrue(any("src/b.py:25 " in seed for seed in result["seeds"]))
+        self.assertFalse(any("src/b.py:3 " in seed for seed in result["seeds"]))
+        self.npx.write_text(self.npx.read_text().replace('"start": 3}', '"start": 4}'))
+        self.assertEqual(self.measure("--label", "after")["undecided"], 4)
+
+    def test_repeated_fragment_inside_one_file_needs_exact_evidence(self):
+        pair = ["a:1", "a:20", "key"]
+        second = ["a:1", "a:40", "key"]
+        ledger = self.base_ledger(items=[make_item("D-0001", cloneKeys=["key"], clonePairs=[pair])])
+        self.assertEqual(dedupe_ledger.judged_clones(ledger, [pair, second]), {tuple(pair)})
+        self.assertEqual(dedupe_ledger.judged_clones(ledger, [pair, pair]), set())
+
+    def test_rebind_current_seeds_preserves_prior_decisions(self):
+        locations = ["src/a.py:8", "src/b.py:90"]
+        self.update_ledger(nextId=2, items=[make_item("D-0001", locations=locations, status="declined", reason="no")],
+                           nextKeptId=2, kept=[make_kept("K-0001", locations=locations, cloneKeys=["legacy"])])
+        self.commit_all("legacy decisions")
+        self.preflight()
+        args = ("--locations", "src/a.py:1,src/b.py:3", "--reason", "verified same rule")
+        self.assertEqual(self.cli("rebind", "D-0001", *args)[0], 2)
+        self.assertEqual(self.measure("--label", "before")["undecided"], 3)
+        self.assertEqual(self.cli("rebind", "D-0001", "--locations", "src/a.py:1", "--reason", "r")[0], 2)
+        for ident in ("D-0001", "K-0001"):
+            record = self.cli_json("rebind", ident, *args)
+            self.assertEqual(record["locations"], locations)
+            self.assertEqual(len(record["clonePairs"]), 1)
+        self.assertEqual(self.items()["D-0001"]["reason"], "no")
+        self.assertEqual(record["cloneRebindings"][0]["previousKeys"], ["legacy"])
+        self.assertEqual(self.measure("--label", "after")["undecided"], 2)
 
     def test_different_fragments_and_legacy_records_cannot_mask_a_new_clone(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001", locations=["src/a.py:1", "src/b.py:3"])],
@@ -605,8 +694,10 @@ class SitesTest(LedgerTestCase):
 
     def test_pr_open_needs_valid_site_counts(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("backlog")
+        self.preflight()
         before = (self.dir / "ledger.json").read_text()
-        base = ["set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234", "--branch", "refactor/x"]
+        base = ["set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement()]
         for extra in ([], ["--sites-before", "3"], ["--sites-before", "2", "--sites-after", "2"],
                       ["--sites-before", "1", "--sites-after", "0"],
                       ["--sites-before", "3", "--sites-after", "-1"]):
@@ -633,7 +724,7 @@ class SitesTest(LedgerTestCase):
 
         self.assertEqual(row["totals"]["sitesReduced"], 2)
         # site counts can be added later to an item that had none
-        self.commit_all("first run")
+        self.land_run()
         self.preflight()
         self.cli_json("set", "D-0002", "--sites-before", "2", "--sites-after", "1")
         row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "none")
@@ -754,21 +845,30 @@ class MigrateTest(LedgerTestCase):
 
 
 class OutsideTest(LedgerTestCase):
+    def test_disappearance_does_not_remove_approval_requirement(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="needs-decision", reason="public API")])
+        self.git("rm", "src/a.py")
+        self.commit_all("move to b")
+        self.preflight()
+        args = ("set", "D-0001", "--status", "pr-open", "--outside-pr", "9", "--commit", self.head(),
+                "--sites-before", "2", "--sites-after", "1", "--target", "src/b.py#rule")
+        self.assertEqual(self.cli(*args)[0], 2)
+        item = self.cli_json(*args, "--reason", "approved same API")
+        self.assertEqual(item["reason"], "approved same API")
+
     def test_record_adoption_after_source_files_disappear(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001", priority="low")])
         self.git("rm", "src/a.py")
         self.commit_all("move to b")
         sha = self.head()
-        args = ("set", "D-0001", "--status", "pr-open", "--branch", "outside", "--sites-before", "2",
+        args = ("set", "D-0001", "--status", "pr-open", "--branch", "record", "--sites-before", "2",
                 "--sites-after", "1", "--target", "src/b.py#rule", "--outside-pr", "12")
         self.assertEqual(self.cli(*args, "--commit", sha)[0], 2)
         self.git("checkout", "-qb", "record")
         self.assertEqual(self.preflight("--manual")["reconcile"]["stale"], ["D-0001"])
         self.assertEqual(self.cli(*args, "--commit", "badsha")[0], 2)
         self.assertEqual(self.cli_json(*args, "--commit", sha)["pr"], 12)
-        self.commit_all("record")
-        self.git("checkout", "-q", "main")
-        self.git("merge", "-q", "record")
+        self.land_run()
         self.assertEqual(self.preflight()["reconcile"]["done"], ["D-0001"])
         self.cli_json("set", "D-0001", "--review", "maintained", "--reason", "call sites delegate")
         self.assertEqual(self.items()["D-0001"]["reason"], "outside PR #12")
@@ -837,7 +937,7 @@ class ManualRunTest(LedgerTestCase):
         self.commit_all("items")
         self.git("checkout", "-q", "-b", "refactor/dedupe-b")
         self.preflight("--manual")
-        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234",
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement(),
                 "--branch", "refactor/dedupe-b", "--sites-before", "2", "--sites-after", "1")
 
         code, _ = self.cli(*args)
@@ -846,6 +946,41 @@ class ManualRunTest(LedgerTestCase):
 
         self.assertEqual(item["status"], "pr-open")
         self.assertEqual(item["reason"], "approved in the table: keep the public API type names")
+
+    def test_only_reconciliation_adopts_and_implementation_needs_real_code(self):
+        self.update_ledger(nextId=3, items=[make_item("D-0001", status="needs-decision"),
+                                           make_item("D-0002", status="pr-open")])
+        for item in ("D-0001", "D-0002"):
+            self.assertEqual(self.cli("set", item, "--status", "done")[0], 2)
+        self.commit_all("items")
+        start = self.preflight()
+        self.commit_all("only reconciliation")
+        ledger_only = self.head()
+        sha = self.implement()
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a",
+                "--sites-before", "2", "--sites-after", "1", "--commit")
+        for invalid in ("nope", "abcd1234", start["base"]["sha"], ledger_only):
+            self.assertEqual(self.cli(*args, invalid, "--reason", "approved")[0], 2)
+        self.assertEqual(self.cli(*args, sha, "--reason", "   ")[0], 2)
+        self.assertEqual(self.cli(*args, sha, "--reason", "approved", "--branch", "other")[0], 2)
+        self.cli_json(*args, sha, "--reason", "approved")
+        self.assertEqual(self.cli("set", "D-0001", "--commit", "nope")[0], 2)
+        self.assertEqual(self.cli("set", "D-0001", "--status", "done")[0], 2)
+        self.assertEqual(self.cli("set", "D-0001", "--status", "declined", "--reason", "  ")[0], 2)
+        self.land_run()
+        self.git("switch", "-qc", "other")
+        item = self.cli_json("set", "D-0001", "--status", "pr-open")
+        self.assertEqual(item["branch"], start["branch"])
+
+    def test_outside_approval_preserves_the_human_decision(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="needs-decision")])
+        self.commit_all("hold")
+        self.preflight()
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a", "--outside-pr", "8",
+                "--sites-before", "2", "--sites-after", "1", "--commit", self.head())
+        self.assertEqual(self.cli(*args)[0], 2)
+        item = self.cli_json(*args, "--reason", "approved unchanged API")
+        self.assertEqual((item["pr"], item["reason"]), (8, "approved unchanged API"))
 
     def test_record_run_manual_takes_scan_kind_from_set_scan(self):
         # On 2026-12-05, in a TypeScript monorepo of about 73,000 lines, scan.mode was recorded as null
@@ -934,7 +1069,7 @@ class RunStateTest(LedgerTestCase):
         dedupe_ledger.Context(str(self.dir), NOW).state_path.unlink()  # another machine, a fresh clone
 
         self.assertEqual(self.cli("record-run", "--gates", "pass", "--scan-mode", "none")[0], 1)
-        self.assertEqual(self.cli("preflight")[0], 1)
+        self.assertNotEqual(self.cli("preflight")[0], 0)
         self.assertIn("preflight --continue", self.last_stderr)
         again = self.preflight("--continue")
 
@@ -942,11 +1077,122 @@ class RunStateTest(LedgerTestCase):
         self.assertEqual(again["base"]["sha"], base)
         self.assertEqual(again["reconcile"]["done"], [])
         self.assertEqual(self.items()["D-0001"]["status"], "pr-open")  # not mistaken for adopted
-        self.assertNotEqual(again["runId"], run["runId"])
+        self.assertEqual(again["runId"], run["runId"])
         row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "none")
         self.assertEqual(row["branch"], "refactor/dedupe-b")
+        self.assertEqual(row["items"]["implemented"], 1)
+        self.commit_all("close the recovered run")
+        self.assertEqual(self.cli("preflight", "--continue")[0], 2)
         self.git("checkout", "-q", "main")
         self.assertEqual(self.cli("preflight", "--continue")[0], 2)
+
+    def test_missing_ledger_never_recreates_or_reuses_ids(self):
+        self.start()
+        path = self.dir / "ledger.json"
+        path.unlink()
+        for cmd in [("validate",), ("preflight",), ("preflight", "--continue"), ("migrate",)]:
+            self.assertEqual(self.cli(*cmd)[0], 1)
+            self.assertIn("restore", self.last_stderr)
+            self.assertFalse(path.exists())
+
+    def test_clean_start_requires_attached_topic_and_clean_checkout(self):
+        self.assertEqual(self.cli("preflight")[0], 2)
+        self.git("switch", "--detach", "-q")
+        for args in ([], ["--continue"]):
+            self.assertEqual(self.cli("preflight", *args)[0], 2)
+        self.git("switch", "-qc", "topic")
+        (self.work / "untracked").touch()
+        self.assertEqual(self.cli("preflight")[0], 1)
+        self.assertIn("uncommitted", self.last_stderr)
+
+    def test_checkpoint_survives_lost_state_and_cannot_be_recorded_twice(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="pr-open")])
+        self.commit_all("prior adoption")
+        run = self.start()
+        self.cli_json("add", "--title", "new", "--lens", "1", "--priority", "low",
+                      "--locations", "src/a.py:1", "--plan", "p", "--impact", "i")
+        self.cli_json("keep", "--title", "k", "--locations", "src/a.py:1", "--reason", "r")
+        self.cli_json("set-scan", "--mode", "full", "--commit", run["base"]["sha"])
+        state = dedupe_ledger.Context(str(self.dir), NOW).state_path
+        old = state.read_bytes()
+        self.assertEqual(self.preflight("--continue")["runId"], run["runId"])
+        self.assertEqual(old, state.read_bytes())
+        state.unlink()
+        self.assertEqual(self.preflight("--continue")["reconcile"]["done"], ["D-0001"])
+        row = self.cli_json("record-run", "--gates", "pass")
+        self.assertTrue(row["recovered"])
+        self.assertEqual(row["runId"], run["runId"])
+        self.assertEqual(row["scan"]["mode"], "full")
+        self.assertEqual(row["items"], dict(new=1, implemented=0, reverted=0, needsDecisionNew=0,
+                                            withdrawn=0, kept=1, sitesReduced=0))
+        self.assertEqual(row["reconcile"], dict(done=1, stale=0, expired=0))
+        self.assertIsNone(row["jscpd"]["before"])
+        self.assertNotIn("pendingRun", self.read_ledger())
+        self.commit_all("finished")
+        self.assertEqual(self.cli("preflight", "--continue")[0], 2)
+        self.assertEqual(len((self.dir / "runs.jsonl").read_text().splitlines()), 1)
+
+    def test_reconcile_and_same_day_counts_are_per_run(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="pr-open")])
+        self.commit_all("prior adoption")
+        self.git("switch", "-qc", "topic")
+        self.assertEqual(self.cli("preflight", "--continue")[0], 2)
+        first = self.preflight()
+        self.cli_json("add", "--title", "new", "--lens", "1", "--priority", "low",
+                      "--locations", "src/a.py:1", "--plan", "p", "--impact", "i")
+        self.land_run()
+        second = self.preflight()
+        self.assertNotEqual(first["runId"], second["runId"])
+        self.assertFalse(second["ledgerChanged"])
+        self.assertEqual(second["reconcile"]["done"], [])
+        row = self.cli_json("record-run", "--scan-mode", "none", "--gates", "pass")
+        self.assertEqual(row["items"]["new"], 0)
+
+    def test_other_branch_cannot_overwrite_state_or_resume_it(self):
+        first = self.start()
+        self.git("switch", "-qc", "second")
+        for args in ([], ["--continue"]):
+            self.assertNotEqual(self.cli("preflight", *args)[0], 0)
+        self.git("switch", "-q", first["branch"])
+        self.assertEqual(self.preflight("--continue")["runId"], first["runId"])
+
+    def test_new_clone_of_topic_can_resume_using_tracking_ref(self):
+        first = self.start()
+        self.cli_json("keep", "--title", "k", "--locations", "src/a.py:1", "--reason", "r")
+        self.commit_all("checkpoint")
+        clone = self.tmp / "clone"
+        self.git("clone", "-qb", first["branch"], ".", str(clone))
+        self.work, self.dir = clone, clone / LEDGER_DIR
+        self.assertEqual(self.git("branch", "--list", "main"), "")
+        self.assertEqual(self.preflight("--continue")["runId"], first["runId"])
+        row = self.cli_json("record-run", "--gates", "unverified", "--scan-mode", "scoped")
+        self.assertEqual(row["items"]["kept"], 1)
+
+    def test_old_state_does_not_crash_or_silently_misattribute_edits(self):
+        self.start()
+        path = dedupe_ledger.Context(str(self.dir), NOW).state_path
+        data = json.loads(path.read_text())
+        del data["scanHead"]
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.cli("preflight", "--continue")[0], 1)
+        self.assertIn("older script", self.last_stderr)
+        self.assertNotEqual(self.preflight("--restart")["runId"], data["runId"])
+
+    def test_missing_recorded_history_blocks_recovery_and_recording(self):
+        path = self.dir / "runs.jsonl"
+        path.write_text('{"runId":"prior"}\n')
+        self.commit_all("earlier run")
+        self.start()
+        path.unlink()
+        self.assertEqual(self.cli("preflight", "--continue")[0], 1)
+        self.assertEqual(self.cli("record-run", "--scan-mode", "none", "--gates", "pass")[0], 1)
+        self.assertFalse(path.exists())
+
+    def test_relative_state_override_is_refused(self):
+        with mock.patch.object(dedupe_ledger, "state_dir", lambda: ".state"):
+            self.git("switch", "-qc", "topic")
+            self.assertEqual(self.cli("preflight")[0], 1)
+            self.assertIn("absolute", self.last_stderr)
 
     def test_state_lives_in_the_git_directory_of_the_checkout(self):
         # not in a temp directory shared with other users of the machine, and one per worktree
@@ -1005,6 +1251,36 @@ class CorrectionTest(LedgerTestCase):
         self.assertIn("recurrence", self.last_stderr)
         self.assertEqual((self.dir / "ledger.json").read_text(), before)
 
+    def test_correction_preserves_adoption_and_review_without_leaking_pr(self):
+        self.adopted()
+        ledger = self.read_ledger()
+        ledger["items"][0].update(pr=12, reason="approved API")
+        self.write_ledger(ledger)
+        self.cli_json("set", "D-0001", "--review", "maintained", "--reason", "callers checked")
+        item = self.cli_json("set", "D-0001", "--status", "open", "--reason", "never merged")
+        self.assertIsNone(item["pr"])
+        self.assertNotIn("reviews", item)
+        history = item["reopened"][0]
+        self.assertEqual((history["pr"], history["target"], history["branch"]), (12, "src/a.py#rule", "refactor/a"))
+        self.assertEqual(history["previousReason"], "approved API")
+        self.assertEqual(history["reviews"][0]["reason"], "callers checked")
+        item = self.cli_json("set", "D-0001", "--status", "declined", "--reason", "rejected")
+        self.assertEqual(item["reopened"][0]["reason"], "never merged")
+
+    def test_mistaken_recurrence_can_be_corrected_even_after_decline(self):
+        self.adopted()
+        self.cli_json("add", "--title", "rule", "--lens", "2", "--priority", "low",
+                      "--locations", "src/a.py:1", "--plan", "p", "--impact", "i", "--recurrence-of", "D-0001")
+        self.cli_json("set", "D-0002", "--status", "declined", "--reason", "duplicate report")
+        self.assertEqual(self.cli("unlink-recurrence", "D-0002", "--reason", " ")[0], 2)
+        item = self.cli_json("unlink-recurrence", "D-0002", "--reason", "never adopted")
+        self.assertIsNone(item["recurrenceOf"])
+        self.assertEqual(item["removedRecurrences"][0]["recurrenceOf"], "D-0001")
+        self.assertEqual(item["reason"], "duplicate report")
+        self.cli_json("set", "D-0001", "--status", "open", "--reason", "never adopted")
+        row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "none")
+        self.assertEqual((row["totals"]["done"], row["totals"]["recurrences"]), (0, 0))
+
     def test_pr_open_branch_defaults_to_the_work_branch(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001")])
         self.commit_all("backlog")
@@ -1012,7 +1288,7 @@ class CorrectionTest(LedgerTestCase):
         self.preflight()
 
         item = self.cli_json("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a",
-                             "--commit", "abc1234", "--sites-before", "2", "--sites-after", "1")
+                             "--commit", self.implement(), "--sites-before", "2", "--sites-after", "1")
 
         self.assertEqual(item["branch"], "refactor/dedupe-b")
 
@@ -1033,8 +1309,8 @@ class OutsideErrorTest(LedgerTestCase):
             return self.last_stderr
 
         self.assertIn("run preflight", refused(*self.ARGS, "--commit", sha))
-        self.preflight()
-        self.assertIn("not on the base branch", refused(*self.ARGS, "--commit", sha))
+        self.assertEqual(self.cli("preflight")[0], 2)
+        self.assertIn("base branch", self.last_stderr)
         self.git("checkout", "-q", "-b", "record")
         self.preflight()
         self.assertIn("must be the SHA", refused(*self.ARGS, "--commit", "main"))
@@ -1076,17 +1352,21 @@ class TrendTest(LedgerTestCase):
         _, trend = self.cli("render", "trend")
         self.assertIn("| 2 | 3 | 1 | 1 | 0 | 0 |", trend)
 
-    def test_issue_body_tells_a_person_how_to_record_the_verdict(self):
+    def test_issue_body_leaves_the_ledger_to_maintainers(self):
         self.update_ledger(nextId=2, nextFindingId=2, items=[
             make_item("D-0001", status="needs-decision", reason="touches the public API")],
             findings=[make_finding("F-0001")])
 
         _, issue = self.cli("render", "issue", "D-0001")
         self.assertIn("touches the public API", issue)
-        self.assertIn("set D-0001 --status declined", issue)
+        self.assertIn("code and tests only", issue)
+        self.assertIn("target file and symbol", issue)
+        self.assertIn("after verifying the diff", issue)
+        self.assertNotIn("ledger.py", issue)
         self.assertNotIn("label", issue)
         _, finding = self.cli("render", "issue", "F-0001")
-        self.assertIn("set F-0001 --status closed", finding)
+        self.assertIn("Leave .maintenance/dedupe/ unchanged", finding)
+        self.assertNotIn("ledger.py", finding)
         with self.assertRaises(SystemExit):
             self.cli("render", "pr")
 

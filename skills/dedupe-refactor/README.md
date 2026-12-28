@@ -1,6 +1,6 @@
 # Using dedupe-refactor
 
-A guide for people. The procedure that agents follow is defined in [SKILL.md](SKILL.md), and the
+A guide for people. The procedure that agents follow is defined in [SKILL.md](SKILL.md) and [ledger steps](references/ledger.md). The
 ledger's format and commands are defined in the docstring of `scripts/dedupe_ledger.py`. They are
 not repeated here.
 
@@ -29,16 +29,24 @@ Every run is started by a person and stops for approval. There is no unattended 
 
 1. Stop the scheduled run first, wherever it is registered. This skill never registered or
    removed it for you, and the commands its prompt calls no longer exist
-2. Merge or close the open nightly PRs. A ledger in a closed PR is no longer read back: record a
-   rejection yourself with `ledger.py set <ID> --status declined --reason "<why>"`
+2. Resolve pending work with the maintainers. A closed PR does not prove rejection.
+   Check the base and compare titles, locations and history before reusing any ID.
+   For an idea absent from the base, add a reviewed record under a fresh ID on a work
+   branch after upgrade. Record an actual rejection with
+   `ledger.py set <ID> --status declined --reason "<why>"`. Never import a PR ledger wholesale.
 3. Run `ledger_setup.py --update` on a work branch. It replaces the copies and removes
-   `runbook.md` (an edited one is kept unless `--force` is given)
-4. `config.json` is left as it is. The keys `gates`, `caps`, `restricted`, `issues` and
-   `branchPrefix` are ignored now and can be deleted
+   `runbook.md`. An edited or unrecorded runbook blocks the **whole update** unless forced.
+4. Review old policies before removing ignored keys `gates`, `caps`, `restricted`, `issues` and
+   `branchPrefix`. Preserve required checks and protected areas in repository instructions or CI.
+   Setup leaves `config.json` unchanged. A normal approval cannot override those restrictions.
 5. The ledger is upgraded to schema 3 the next time a command writes it. `reconciledPrs` and
    `declinedStreak` are dropped, and `attempts` on old items is kept but unused. Items stay as
    they are: an `open` item is no longer implemented by anything until someone approves it
-6. The two issue labels are no longer read. Keep or delete them as you like
+6. The old issue labels are ignored. Check other automation before changing them.
+7. Finish open runs before updating. A pre-checkpoint branch cannot recover a lost run ID.
+   Restore missing ledger or history files from Git before setup. Even a forced refresh
+   refuses a deployment missing either file.
+   Verify the source commit and hashes in vendor.json even when VERSION has not changed.
 
 ## Where you approve
 
@@ -74,10 +82,28 @@ only when you merge the work branch. The files in `.maintenance/dedupe/`:
 | `ledger.py` / `procedure.md` / `README.md` / `LICENSE` | Copies from <https://github.com/k0kishima/dedupe-refactor>. Replaced on update, so do not edit them in the target repository |
 | `vendor.json` | Where the copies came from: source URL, version, commit, date, license, and the SHA-256 of each copy |
 
-Between `preflight` and `record-run` the script keeps the state of the run in the Git directory of
-the checkout (`dedupe-run.json`; each worktree has its own). It is not committed and has no time
-limit, so a run can wait for your approval as long as it takes. If it is lost, for example because
-you continue on another machine, `ledger.py preflight --continue` reopens the run on the same branch.
+### Start, resume and close
+
+Use a clean, named work branch from the verified current base. `ledger.py preflight`
+checks the local base, falling back to `origin/<base>` if the local branch is absent.
+It never fetches. Only preflight marks merged rows `done`. Record internal implementations
+with a real code commit on the work branch after the base, before any squash merge.
+Check that its diff addresses the stated rule. If you cannot verify equivalent behavior,
+stop at inventory. A run without verification cannot establish success.
+
+An open run has no timeout. The checkout's Git directory holds `dedupe-run.json`.
+Use an absolute private path outside the checkout for any `DEDUPE_STATE_DIR` override.
+Different worktrees can run independently. Switch back to the original branch and use
+`ledger.py preflight --continue` to retain the same run, even with unfinished edits.
+The first ledger write saves a temporary `pendingRun` checkpoint. Transfer that work
+with the branch to recover after a clone. The recovered run retains its ID, scan mode
+and reconciliation. Local measurements that were lost stay unknown (`null`).
+If both state and checkpoint are absent, do not guess the run or recreate missing files.
+Recover the edits from the original checkout. Only discard abandoned local state with
+`preflight --restart` on a clean work branch after checking that nothing needs recovery.
+
+Run `record-run` once, then commit both data files, including removal of the checkpoint.
+Never merge unfinished checkpoints. For the full sequence see [ledger steps](references/ledger.md).
 
 ## Having approved work done on a schedule
 
@@ -87,7 +113,8 @@ let whatever scheduled agent you already run do the work:
 1. Take an item you approve from the ledger and print an issue body for it:
    `python3 .maintenance/dedupe/ledger.py render issue <ID>`
 2. File the issue and mark it the way your scheduled agent expects (a label, an assignee)
-3. The agent implements the issue like any other and opens a PR
+3. The agent sends code and tests only, with the same evidence as an outside contributor.
+   Keep all ledger changes with the maintainer so the two parties cannot record it twice
 4. After merging, record it as in "Receiving outside contributions" below
 
 The difference from an unattended mode is the order: the decision is made before the change, by a
@@ -100,7 +127,8 @@ as in the `README.md` placed in `.maintenance/dedupe/`:
 
 - An outside PR contains code only. It does not change any file in `.maintenance/dedupe/`
 - The PR description states the item's ID (or that it is not in the ledger) and the number of
-  locations before and after consolidation
+  independent implementations before and after consolidation (including the shared definition),
+  the target file and symbol, why the sites must change together, and checks with results
 - Look for small, tested low-priority items with an existing helper and no external services.
   Check open PRs first. Suggest a new candidate if the list is empty. High and medium items are
   the likeliest to be in progress already. Low priority says nothing about difficulty
@@ -119,10 +147,12 @@ And the ledger is the record of what the maintainers decided, so the people who 
 2. If the item is not in the ledger, add it first with `ledger.py add`. Then run
    `python3 .maintenance/dedupe/ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --target "path#symbol" --sites-before N --sites-after M`.
    Supply the merged commit reachable on base, including the new SHA after squash.
+   For a held item include `--reason "<what the maintainer approved>"`. The PR number alone
+   cannot explain the decision. Verify that the change preserves behavior.
    `--branch` names the branch that carries this ledger row to the base and defaults to the
    work branch you are on; it is not the contributor's branch.
    Check the diff and counts yourself. A former source can have disappeared. This
-   operation accepts a stale item too. For a recurrence create a new item linked with
+   operation accepts a stale item too. A hold still requires a reason if the files vanished. For a recurrence create a new item linked with
    `add --recurrence-of <old-ID>`. Preserve the original adoption
 3. `python3 .maintenance/dedupe/ledger.py record-run --gates pass --scan-mode none`
    (use `pass` only for green checks, `baseline-same` for verified existing failures,
@@ -149,7 +179,10 @@ The ledger row and the code are meant to land together. When they do not:
 - **The row already reached the base and became `done`, but the code did not.** On a new work
   branch, after `preflight`, run `ledger.py set <ID> --status open --reason "<what happened>"`.
   Its site counts leave the totals, and the earlier adoption is kept in the item's `reopened`
-  history. It is refused when a recurrence item already points at it; work on that item instead
+  history, including the old PR, target, decision and reviews. Follow with a separate decline
+  if required. A real recurrence protects the parent. If the link was mistaken, use
+  `ledger.py unlink-recurrence <child-ID> --reason "<evidence>"` first. The original link
+  remains in the child's correction history. Declining the child does not remove the link.
 - **A copy came back after a real adoption.** That is a recurrence, not a correction: add a new
   item with `add --recurrence-of <old-ID>` and leave the old one as history
 
@@ -175,11 +208,16 @@ by comparing item IDs at the run base and the ledger commit before drawing concl
   Compare discoveries only within equivalent scopes. A drained backlog can coexist with
   undiscovered duplication. Use `migrate --withdrawn <IDs>` only for verified old
   misclassifications. Historical run rows are immutable.
-- **Detector evidence** covers text clones. A detector pair is tied to a record by its two
-  files and a digest of the duplicated fragment (`cloneMatching: fragment-paths-v2`); line
-  numbers are not part of it, so edits elsewhere in a file do not undo a decision. Legacy records
-  without evidence can surface again. A done item cannot suppress a recurrence. Rows counted
-  under the earlier rule are marked `†` in the trend table; compare undecided counts only between
-  rows with the same rule and tool configuration. No seed list establishes absence of duplication.
+- **Detector evidence** covers text clones. Under `fragment-occurrences-v3`, unique matches
+  use the file pair and fragment digest, so line shifts alone do not undo the judgment.
+  For repeated fragments only exact recorded endpoints can suppress an unambiguous pair.
+  Check for a third use even when the first two were intentionally left separate.
+  Legacy or ambiguous pairs can resurface. After checking the same decision against
+  `measure --label before`, use
+  `ledger.py rebind <D-or-K-ID> --locations "a.py:4,b.py:21" --reason "<evidence>"`
+  with all current endpoints for that decision. Old keys and the verdict are preserved
+  in history. Repeating `keep` does not refresh evidence. A done item never suppresses a pair.
+  A dagger (†) marks earlier rules, including `fragment-paths-v2`. Compare counts only
+  within the same rule and detector configuration. A missing seed proves nothing.
 - **Cost** varies with scope and agent support. Duration is not recorded, because it would mostly
   measure the wait for approval. Record actual token use externally when available.

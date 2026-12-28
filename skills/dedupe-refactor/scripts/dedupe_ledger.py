@@ -31,7 +31,8 @@ State needed only during a run (run ID, base SHA, reconcile results, measurement
 Git directory (`git rev-parse --git-path dedupe-run.json`), so the working tree stays clean and
 the file is private to the checkout. `DEDUPE_STATE_DIR` overrides the location. The state belongs
 to the branch `preflight` ran on and has no time limit: a run that waits days for approval is still
-the same run. It ends when `record-run` records it.
+the same run. A ledger edit also carries a temporary pendingRun checkpoint to recover that run
+after a clone. record-run removes the checkpoint. Only the local state stores detector evidence.
 
 The ledger holds three kinds of records (schema 3):
     Item D-0001     A candidate for consolidation. It has a priority, a resolution approach and an
@@ -80,6 +81,7 @@ External commands: git comes from PATH. npx can be replaced with the env var `DE
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import copy
 import datetime as dt
 import fnmatch
@@ -131,8 +133,8 @@ JUDGED_ITEM_STATUSES = ("open", "pr-open", "declined", "withdrawn", "needs-decis
 # real adoption is not this case: record it as a new item with `add --recurrence-of`.
 TRANSITIONS = {
     "open": ("pr-open", "needs-decision", "stale", "declined", "withdrawn"),
-    "pr-open": ("open", "done", "declined"),
-    "needs-decision": ("open", "pr-open", "declined", "done", "stale"),
+    "pr-open": ("open", "declined"),
+    "needs-decision": ("open", "pr-open", "declined", "stale"),
     "declined": ("open",),
     "withdrawn": ("open",),
     "stale": ("open",),
@@ -153,7 +155,7 @@ MEASURE_TIMEOUT_SEC = 180
 SEED_LIMIT = 20
 # How detector pairs are tied to ledger records (clone_key). Recorded on every run row so that the
 # undecided series is compared only within one rule
-CLONE_MATCHING = "fragment-paths-v2"
+CLONE_MATCHING = "fragment-occurrences-v3"
 _UNSET: Any = object()
 
 
@@ -303,6 +305,9 @@ class Context:
             raise EnvError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
         return proc
 
+    def branch(self) -> str:
+        return self.git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip()
+
     def is_ancestor(self, sha: str, of: str = "HEAD") -> bool:
         return self.git("merge-base", "--is-ancestor", sha, of, check=False).returncode == 0
 
@@ -328,18 +333,39 @@ class Context:
         return self._ledger
 
     def load_ledger(self) -> dict:
-        if not self.ledger_path.exists():
-            return empty_ledger()
+        if not self.ledger_path.is_file():
+            raise EnvError("ledger.json is missing; restore the tracked file or use ledger_setup.py for a new deployment")
         try:
             data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise EnvError(f"cannot read ledger.json: {exc}") from exc
         if not isinstance(data, dict):
             raise EnvError("ledger.json top level is not an object")
+        if not all(key in data for key in ("schema", "nextId", "items")):
+            raise EnvError("incomplete ledger.json; restore the original ledger before continuing")
         self.ledger_schema_on_disk = data.get("schema")
         return normalize_ledger(data)
 
     def save_ledger(self) -> bool:
+        """Keep a portable checkpoint only while the ledger has unfinished edits.
+
+        A new clone loses the checkout's state. Persist identity, reconciliation and scan
+        facts alongside those edits, never machine paths or detector evidence. An old
+        checkout must not silently attribute edits to a date or another run.
+        """
+        state = self.fresh_state()
+        pending = self.ledger.get("pendingRun")
+        if pending is not None and (not isinstance(pending, dict) or not state
+                                    or pending.get("runId") != state["runId"]):
+            raise EnvError("unfinished ledger edits: use preflight --continue on the original branch")
+        if state:
+            checkpoint = {key: state[key] for key in (
+                "runId", "branch", "baseBranch", "baseSha", "startedAt", "reconcile")}
+            checkpoint["scanned"] = state.get("scanned")
+            checkpoint["changedFiles"] = state["scan"]["changedFiles"]
+            checkpoint["since"] = state["scan"]["since"]
+            checkpoint["scanHead"] = state["scanHead"]
+            self.ledger["pendingRun"] = checkpoint
         return write_if_changed(self.ledger_path, dump_json(self.ledger))
 
     # --- Run state
@@ -354,11 +380,13 @@ class Context:
             override = state_dir()
             proc = None if override else self.git("rev-parse", "--git-path", "dedupe-run.json", check=False)
             if override:
+                if not Path(override).is_absolute() or Path(override).resolve().is_relative_to(self.root):
+                    raise EnvError("DEDUPE_STATE_DIR must be an absolute path outside the working tree")
                 self._state_path = Path(override) / f"dedupe-run-{digest}.json"
             elif proc.returncode == 0 and proc.stdout.strip():
                 self._state_path = (self.root / proc.stdout.strip()).resolve()
             else:
-                self._state_path = Path(tempfile.gettempdir()) / f"dedupe-run-{digest}.json"
+                raise EnvError("cannot locate the checkout Git directory for run state")
         return self._state_path
 
     @property
@@ -392,7 +420,10 @@ class Context:
             state = self.state
             fresh = None
             if state and state.get("runId") and state.get("baseSha") and not state.get("recorded"):
-                current = self.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+                if "scanHead" not in state:
+                    raise EnvError("unfinished run from an older script; finish with that version or "
+                                   "use preflight --restart on a clean work branch")
+                current = self.branch()
                 if state.get("branch") == current and self.is_ancestor(state["baseSha"]):
                     fresh = state
             self._fresh = fresh
@@ -483,6 +514,20 @@ def validate_ledger(ledger: dict) -> list:
     if ledger.get("schema") != LEDGER_SCHEMA:
         errors.append(f"ledger.schema must be {LEDGER_SCHEMA} (this ledger.py can read "
                       f"{' / '.join(map(str, (*UPGRADABLE_SCHEMAS, LEDGER_SCHEMA)))})")
+    if "pendingRun" in ledger:
+        p = ledger["pendingRun"]
+        if not (isinstance(p, dict)
+                and all(isinstance(p.get(k), str) and p[k] for k in
+                        ("branch", "baseBranch", "startedAt", "runId", "baseSha"))
+                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", p["baseSha"])
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{12}", p["runId"])
+                and all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{7,64}", sha)
+                        for sha in (p.get("scanHead"), p.get("since") or p["baseSha"]))
+                and p.get("scanned") in (None, "full", "incremental")
+                and _is_int(p.get("changedFiles"))
+                and isinstance(p.get("reconcile"), dict)
+                and all(isinstance(p["reconcile"].get(k), list) for k in ("done", "expired", "stale"))):
+            errors.append("ledger.pendingRun is invalid")
     if ledger.get("kind") != "dedupe":
         errors.append('ledger.kind must be "dedupe"')
     for key in ("nextId", "nextFindingId", "nextKeptId"):
@@ -602,6 +647,11 @@ def validate_ledger(ledger: dict) -> list:
             keys = record.get("cloneKeys", [])
             if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
                 errors.append("cloneKeys must be a list of strings")
+            pairs = record.get("clonePairs", [])
+            if not isinstance(pairs, list) or not all(
+                    isinstance(pair, list) and len(pair) == 3 and all(isinstance(x, str) for x in pair)
+                    for pair in pairs):
+                errors.append("clonePairs must contain two locations and a key per pair")
     return errors
 
 
@@ -641,6 +691,8 @@ def reconcile(ctx: Context, ledger: dict) -> dict:
             continue
         paths = [strip_line(loc) for loc in item.get("locations") or []]
         if paths and not any((ctx.root / p).exists() for p in paths):
+            if item["status"] == "needs-decision":
+                item["pendingDecision"] = item.get("reason") or "awaiting human judgment"
             item["status"] = "stale"
             item["reason"] = "all location files are gone"
             item["updatedRun"] = run_id
@@ -724,9 +776,9 @@ def _allocate(records: list, wanted: str, prefix: str, next_key: str, ledger: di
 # ---------------------------------------------------------------- Scan range
 
 
-def changed_files(ctx: Context, since: str) -> list:
+def changed_files(ctx: Context, since: str, head: str = "HEAD") -> list:
     """Files changed in since..HEAD, excluding the exclude globs and the ledger directory."""
-    proc = ctx.git("diff", "--name-only", f"{since}..HEAD")
+    proc = ctx.git("diff", "--name-only", f"{since}..{head}")
     excludes = list(ctx.config["scan"]["exclude"])
     ledger_prefix = f"{ctx.rel_dir}/" if ctx.rel_dir else None
     files = []
@@ -779,19 +831,17 @@ def full_scan_reasons(ctx: Context, ledger: dict, changed: int | None) -> list:
 # ---------------------------------------------------------------- Commands
 
 
-def work_base_sha(ctx: Context, base_branch: str, current: str) -> str:
-    """Check the starting point of a run and return the SHA at the tip of the base branch.
+def base_ref(ctx: Context, base_branch: str) -> str:
+    """A clone of a topic branch may have only origin's tracking ref for the base."""
+    for ref in (f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"):
+        if ctx.git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
+            return ref
+    raise EnvError(f"missing {base_branch} and origin/{base_branch}; fetch and verify the base first")
 
-    The work branch must be cut from the latest base and its ledger must still match the base.
-    Reconcile step R1 treats `pr-open` items in this ledger as having reached the base and marks
-    them `done`, so if the work branch already set items to `pr-open`, unmerged items would be
-    mistaken for adopted ones.
-    """
-    proc = ctx.git("rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}^{{commit}}",
-                   check=False)
-    base_sha = proc.stdout.strip()
-    if proc.returncode != 0 or not base_sha:
-        raise EnvError(f"the base branch {base_branch} does not exist")
+
+def work_base_sha(ctx: Context, base_branch: str, current: str) -> str:
+    """Only reconcile the base ledger. A work branch's own pr-open entries are unmerged."""
+    base_sha = ctx.git("rev-parse", base_ref(ctx, base_branch)).stdout.strip()
     if not ctx.is_ancestor(base_sha):
         raise EnvError(f"the work branch {current} is not cut from the latest {base_branch} commit")
     if ctx.git("diff", "--quiet", base_sha, "HEAD", "--", ctx.rel("ledger.json"),
@@ -818,37 +868,59 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
     if errors:
         raise EnvError("validation failed: " + "; ".join(errors))
     base_branch = config["baseBranch"]
-    current = ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    current = ctx.branch()
+    if not current or current == base_branch:
+        raise UsageError("preflight requires a work branch, not the base branch or detached HEAD")
+    ledger = ctx.ledger
+    pending = ledger.get("pendingRun")
     resumed = bool(args.resume)
+    state = None if args.restart else ctx.fresh_state()
+    if ctx.state and not ctx.state.get("recorded") and not args.restart:
+        if not state or not resumed:
+            raise EnvError("an unfinished run exists: use preflight --continue on its branch, "
+                           "or --restart on a clean branch to discard local state")
     if resumed:
-        if current == base_branch:
-            raise UsageError("--continue reopens a run on a work branch, not on the base branch")
-        proc = ctx.git("merge-base", "HEAD", f"refs/heads/{base_branch}", check=False)
-        base_sha = proc.stdout.strip()
-        if proc.returncode != 0 or not base_sha:
-            raise EnvError(f"the work branch {current} shares no history with {base_branch}")
+        check_run_history(ctx)
+        checkpoint = state or pending
+        if not checkpoint or checkpoint["branch"] != current or checkpoint["baseBranch"] != base_branch:
+            raise UsageError("no unfinished run for this branch and base")
+        run_id = checkpoint["runId"]
+        if any(row.get("runId") == run_id for row in read_runs(ctx)):
+            raise UsageError("this run is already recorded")
+        base_sha = checkpoint["baseSha"]
+        if not ctx.is_ancestor(base_sha) or not ctx.is_ancestor(base_sha, base_ref(ctx, base_branch)):
+            raise EnvError("the original base is no longer in both histories")
+        if pending and pending["runId"] != run_id:
+            raise EnvError("checkout and ledger belong to different runs")
+        if not pending and ctx.git("diff", "--quiet", base_sha, "--", ctx.rel("ledger.json"),
+                                   check=False).returncode:
+            raise EnvError("unattributed ledger changes; restore the run checkpoint first")
+        if state:
+            emit({"runId": run_id, "branch": current, "base": {"branch": base_branch, "sha": base_sha},
+                  "backlog": backlog_counts(ledger), "scan": state["scan"], "reconcile": state["reconcile"],
+                  "ledgerChanged": False, "continued": True})
+            return 0
+        rec = checkpoint["reconcile"]
     else:
         if ctx.git("status", "--porcelain").stdout.strip():
             raise EnvError("the working tree has uncommitted changes")
         base_sha = work_base_sha(ctx, base_branch, current)
-    # A second run can start on the same day, even at the same pinned time in tests.
-    run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
-    # preflight starts a new run, so it does not carry over an old run state's runId
-    ctx._state = ctx._fresh = {"startedAt": iso(ctx.now), "runId": run_id, "branch": current,
-                               "baseSha": base_sha}
+        if pending:
+            raise EnvError("unfinished ledger edits; use preflight --continue on the original branch")
+        run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
+        ctx._fresh = {"runId": run_id}
+        rec = reconcile(ctx, ledger)
 
-    ledger = ctx.ledger
-    rec = {"done": [], "stale": [], "expired": []} if resumed else reconcile(ctx, ledger)
-
-    since = ledger["scan"].get("lastScanCommit")
+    scan_head = pending["scanHead"] if resumed else ctx.git("rev-parse", "HEAD").stdout.strip()
+    since = pending.get("since") if resumed else ledger["scan"].get("lastScanCommit")
     changed_list: list = []
     changed: int | None = None
     if since and ctx.git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0 \
             and ctx.is_ancestor(since):
-        changed_list = changed_files(ctx, since)
+        changed_list = changed_files(ctx, since, scan_head)
         changed = len(changed_list)
     full_reasons = full_scan_reasons(ctx, ledger, changed)
-    ledger_changed = ctx.save_ledger()
+    ledger_changed = not resumed and ctx.ledger_path.read_text(encoding="utf-8") != dump_json(ledger)
     ctx.changed_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.changed_path.write_text("".join(f"{p}\n" for p in changed_list), encoding="utf-8")
 
@@ -870,6 +942,7 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
     }
     state = {
         "root": str(ctx.root),
+        "scanHead": scan_head,
         "startedAt": iso(ctx.now),
         "runId": run_id,
         "branch": current,
@@ -879,7 +952,12 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         "reconcile": rec,
         "jscpd": {"before": None, "after": None},
     }
+    if resumed:
+        state.update(scanned=pending.get("scanned"), startedAt=pending["startedAt"], recovered=True)
+        state["scan"]["changedFiles"] = pending["changedFiles"]
     ctx.save_state(state)
+    if ledger_changed:
+        ctx.save_ledger()
     emit(output)
     return 0
 
@@ -984,7 +1062,7 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     locations = split_csv(args.locations)
     if not locations:
         raise UsageError("--locations needs at least one location")
-    if args.status == "needs-decision" and not args.reason:
+    if args.status == "needs-decision" and not (args.reason or "").strip():
         raise UsageError("adding with needs-decision requires --reason")
     ledger = ctx.ledger
     item_id = _allocate(ledger["items"], "", "D", "nextId", ledger)
@@ -992,7 +1070,7 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     if args.recurrence_of and item_by_id(ctx, args.recurrence_of)["status"] != "done":
         raise UsageError("--recurrence-of needs an adopted item")
     ledger["items"].append({
-        "cloneKeys": matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
+        **matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
         "id": item_id, "title": args.title, "lens": args.lens, "priority": args.priority,
         "status": args.status, "locations": locations, "plan": args.plan, "impact": args.impact,
         "createdRun": run_id, "updatedRun": run_id,
@@ -1049,7 +1127,7 @@ def cmd_keep(ctx: Context, args: argparse.Namespace) -> int:
             return 0
     kept_id = _allocate(ledger["kept"], "", "K", "nextKeptId", ledger)
     ledger["kept"].append({
-        "cloneKeys": matched_clones(ctx, locations),
+        **matched_clones(ctx, locations),
         "id": kept_id, "title": args.title, "lens": args.lens, "locations": locations,
         "reason": args.reason, "status": "active", "decidedRun": ctx.run_id,
         "decidedCommit": judgment_commit(ctx), "expiredRun": None, "expiredReason": None,
@@ -1081,7 +1159,7 @@ def set_kept(ctx: Context, args: argparse.Namespace) -> int:
         record["expiredReason"] = args.reason
     else:
         record["status"] = "active"
-        record["cloneKeys"] = matched_clones(ctx, record["locations"])
+        record.update(matched_clones(ctx, record["locations"]))
         record["decidedRun"] = ctx.run_id
         record["decidedCommit"] = judgment_commit(ctx)
         record["expiredRun"] = None
@@ -1140,6 +1218,40 @@ def check_outside_pr(ctx: Context, args: argparse.Namespace) -> None:
                          "(update the base, cut a new work branch and run preflight again)")
 
 
+def check_implementation(ctx: Context, args: argparse.Namespace) -> None:
+    """Check the original commit before squash can replace it. Only reconcile confirms adoption."""
+    state = ctx.fresh_state()
+    if not state or not state["branch"] or state["branch"] == ctx.config["baseBranch"]:
+        raise UsageError("pr-open requires preflight on this work branch")
+    if args.branch is None:
+        args.branch = state["branch"]
+    if args.branch != state["branch"]:
+        raise UsageError("--branch must name the current branch carrying the ledger row")
+    if args.outside_pr is not None:
+        return  # check_outside_pr verified the merged commit on base
+    if not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.commit or ""):
+        raise UsageError("pr-open requires --commit with the implementation SHA")
+    if not ctx.is_ancestor(args.commit) or ctx.is_ancestor(args.commit, state["baseSha"]):
+        raise UsageError("--commit must be on this branch and not already on the preflight base")
+    paths = ctx.git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z",
+                    args.commit).stdout.split("\0")
+    if not any(p and not p.startswith(ctx.rel_dir + "/") for p in paths):
+        raise UsageError("--commit must include changes outside the ledger directory")
+
+
+def cmd_unlink_recurrence(ctx: Context, args: argparse.Namespace) -> int:
+    """Correct a mistaken link before reopening its parent. A decline alone proves no mistake."""
+    item = item_by_id(ctx, args.id)
+    if not item.get("recurrenceOf") or not args.reason.strip():
+        raise UsageError("unlink-recurrence needs a linked item and a nonblank correction reason")
+    item.setdefault("removedRecurrences", []).append({
+        "run": ctx.run_id, "recurrenceOf": item["recurrenceOf"], "reason": args.reason})
+    item["recurrenceOf"] = None
+    ctx.save_ledger()
+    emit(item)
+    return 0
+
+
 def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     """Update an item. Findings (F-) accept only --issue and --status open|issue|closed.
     Decisions (K-) are passed to set_kept.
@@ -1172,13 +1284,10 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     is required because an optional field gets forgotten and the total silently comes out small. Site
     counts can also be added to an already adopted item later.
     """
+    if args.reason is not None and not args.reason.strip():
+        raise UsageError("--reason must not be blank")
     if args.outside_pr is not None:
         check_outside_pr(ctx, args)
-        args.reason = f"outside PR #{args.outside_pr}"
-    if args.status == "pr-open" and args.branch is None:
-        # The branch that carries this ledger row to the base: the one being worked on. That holds
-        # for an outside PR too, where the code came from someone else's branch.
-        args.branch = ctx.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() or None
     if (args.target or args.review) and not ITEM_ID_RE.match(args.id):
         raise UsageError("--target and --review apply only to items")
     if KEPT_ID_RE.match(args.id):
@@ -1199,10 +1308,16 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     item = item_by_id(ctx, args.id)
     current = item.get("status")
     target = args.status
+    if (args.commit is not None or args.branch is not None) and not (target == "pr-open" and current != target):
+        raise UsageError("--branch and --commit are only set when entering pr-open")
     if args.outside_pr is not None:
         if current not in ("open", "stale", "needs-decision"):
             raise UsageError("outside adoption requires an open, stale or needs-decision item")
         item["pr"] = args.outside_pr
+        if item.get("pendingDecision") and not args.reason:
+            raise UsageError("a stale held item needs --reason with the human approval")
+        if current != "needs-decision" and args.reason is None:
+            args.reason = f"outside PR #{args.outside_pr}"
     if args.review:
         if current != "done" or not args.reason or not args.reason.strip():
             raise UsageError("--review needs a done item and --reason with verification evidence")
@@ -1215,6 +1330,8 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         item["target"] = args.target
     sites_given = (args.sites_before, args.sites_after) != (None, None)
     if sites_given:
+        if (target or current) not in ("done", "pr-open"):
+            raise UsageError("site counts belong to a pr-open or done item")
         if args.sites_after == 0:
             raise UsageError("count the shared implementation in the after total")
         problem = sites_error(args.sites_before, args.sites_after)
@@ -1224,26 +1341,32 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         outside_stale = current == "stale" and args.outside_pr is not None
         if not outside_stale and target not in TRANSITIONS.get(current, ()):
             raise UsageError(f"{args.id}: {current} to {target} is not an allowed transition")
-        if target == "pr-open" and not (args.commit and args.branch):
-            raise UsageError("pr-open requires --commit (and --branch when HEAD is detached)")
+        if target == "pr-open":
+            check_implementation(ctx, args)
+            item["implementedRun"] = ctx.run_id
         if target == "pr-open" and not item.get("target"):
             raise UsageError("pr-open requires --target (shared implementation)")
         if target == "pr-open" and not sites_given:
             raise UsageError("pr-open requires --sites-before and --sites-after (site counts before and after consolidation)")
         if target in ("needs-decision", "declined", "withdrawn") and not args.reason:
             raise UsageError(f"{target} requires --reason")
-        if current == "needs-decision" and target == "pr-open" and not args.reason:
-            raise UsageError("going from needs-decision to pr-open requires --reason (the human's approval)")
+        if (current == "needs-decision" or item.get("pendingDecision")) and target in ("pr-open", "open") and not args.reason:
+            raise UsageError("leaving needs-decision for implementation requires --reason (the human's approval)")
+        if target in ("pr-open", "open") and item.get("pendingDecision"):
+            item.pop("pendingDecision")
         if current == "done" and target == "open":
             if not args.reason or not args.reason.strip():
                 raise UsageError("reopening an adopted item requires --reason (why the adoption did not hold)")
             if any(other.get("recurrenceOf") == args.id for other in ctx.ledger["items"]):
                 raise UsageError(f"{args.id} has a recurrence linked to it; work on that item instead")
-            item.setdefault("reopened", []).append({
-                "run": ctx.run_id, "reason": args.reason, "commit": item.get("commit"),
-                "sitesBefore": item.get("sitesBefore"), "sitesAfter": item.get("sitesAfter")})
-            item.pop("reviews", None)
-        if current in ("pr-open", "done") and target == "open":
+            previous = {key: item.get(key) for key in
+                        ("branch", "commit", "pr", "target", "sitesBefore", "sitesAfter", "implementedRun")}
+            previous.update(run=ctx.run_id, reason=args.reason, previousReason=item.get("reason"),
+                            reviews=item.pop("reviews", []))
+            item.setdefault("reopened", []).append(previous)
+        if current in ("pr-open", "done") and target in ("open", "declined"):
+            item["pr"] = None
+            item.pop("implementedRun", None)
             item["branch"] = None
             item["commit"] = None
             item["sitesBefore"] = None
@@ -1284,10 +1407,11 @@ def cmd_set_scan(ctx: Context, args: argparse.Namespace) -> int:
     if args.mode == "full":
         scan["lastFullScanAt"] = iso(ctx.now)
         scan["lastFullScanCommit"] = args.commit
-    ctx.save_ledger()
     state = ctx.fresh_state()
     if state is not None:
         state["scanned"] = args.mode
+    ctx.save_ledger()
+    if state is not None:
         ctx.save_state(state)
     emit(scan)
     return 0
@@ -1295,7 +1419,8 @@ def cmd_set_scan(ctx: Context, args: argparse.Namespace) -> int:
 
 def pr_open_items(ctx: Context) -> list:
     """Items set to pr-open in this run. Preflight reconciliation turns earlier pr-open items into done."""
-    return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"]
+    return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"
+            and i.get("implementedRun") == ctx.run_id]
 
 
 def _report_name(ctx: Context, name: str) -> str:
@@ -1318,7 +1443,7 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     declines; jscpd is secondary. jscpd only sees token matches (lens 1), so neither the duplication
     rate nor thresholds go into the output or the records
     (targeting the rate pressures cheap moves such as wrong abstractions or extra excludes).
-    The config (jscpd.json) and version are pinned in the repository so counts compare across nights.
+    The config (jscpd.json) and version are pinned in the repository so counts compare across runs.
     The run goes on even if measurement fails, so a failure returns null and error with exit code 0.
 
     A pair is tied to a record when the record was made (clone_key, matched_clones), and only a live
@@ -1376,16 +1501,16 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
             result["clones"] = clones if isinstance(clones, int) else len(duplicates)
             lines = total.get("duplicatedLines")
             result["duplicatedLines"] = lines if isinstance(lines, int) else None
-            judged = judged_clones(ctx.ledger)
-            undecided = []
+            detected = []
             for dup in duplicates:
                 pair = clone_pair(ctx, dup)
                 ends = sorted([f"{pair[1]}:{pair[2]}", f"{pair[3]}:{pair[4]}"])
                 key = clone_key([pair[1], pair[3]], dup.get("fragment"))
                 if key:
                     evidence.append([*ends, key])
-                if key not in judged:
-                    undecided.append(pair)
+                detected.append((pair, (*ends, key)))
+            judged = judged_clones(ctx.ledger, evidence)
+            undecided = [pair for pair, identity in detected if identity not in judged]
             result["undecided"] = len(undecided)
             result["seeds"] = clone_seeds(ctx, undecided, args.changed_since)
     finally:
@@ -1423,20 +1548,54 @@ def clone_key(paths: list, fragment: str | None) -> str | None:
     return hashlib.sha256(json.dumps([sorted(paths), fragment]).encode()).hexdigest()
 
 
-def matched_clones(ctx: Context, locations: list) -> list:
-    """Keys of the pairs from this run's `measure --label before` whose two ends are both among the
-    record's locations (path and start line as the seed printed them). The start lines pick which
-    pair between two files the record is about; they are not part of the key. No evidence means no
-    automatic suppression."""
+def matched_clones(ctx: Context, locations: list) -> dict:
+    """Store the actual pairs as well as stable keys. Source text stays out of the ledger."""
     evidence = (ctx.fresh_state() or {}).get("cloneEvidence", [])
     known = {loc.removeprefix("./") for loc in locations}
-    return sorted({key for a, b, key in evidence if a in known and b in known})
+    pairs = [[a, b, key] for a, b, key in evidence if a in known and b in known]
+    return {"cloneKeys": sorted({p[2] for p in pairs}), "clonePairs": pairs}
 
 
-def judged_clones(ledger: dict) -> set:
+def judged_clones(ledger: dict, evidence: list) -> set:
+    """A unique fragment can move. Repeated fragments require unambiguous, exact endpoints.
+
+    With A:4 paired with B:4 and B:25, one decision used to hide both. If a third site
+    appeared while the first pair moved, surface both for review instead of guessing.
+    Legacy v2 keys still work for unique matches. A location alone never proves identity.
+    """
     records = [i for i in ledger["items"] if i["status"] in JUDGED_ITEM_STATUSES]
     records.extend(k for k in ledger["kept"] if k["status"] == "active")
-    return {key for record in records for key in record.get("cloneKeys", [])}
+    keys = {key for record in records for key in record.get("cloneKeys", [])}
+    exact = {tuple(p) for record in records for p in record.get("clonePairs", [])}
+    occurrences = Counter(p[2] for p in evidence)
+    identities = Counter(map(tuple, evidence))
+    return {p for p, count in identities.items() if count == 1 and p[2] in keys
+            and (occurrences[p[2]] == 1 or p in exact)}
+
+
+def cmd_rebind(ctx: Context, args: argparse.Namespace) -> int:
+    """Reattach a reviewed live decision to current seeds without changing the original verdict.
+
+    A legacy digest cannot be converted without the source fragment. Require fresh detector
+    evidence and an explicit reason. Keep the original locations for drift and audit.
+    """
+    record = kept_by_id(ctx, args.id) if KEPT_ID_RE.match(args.id) else item_by_id(ctx, args.id)
+    if record["status"] not in (*JUDGED_ITEM_STATUSES, "active") or not args.reason.strip():
+        raise UsageError("rebind requires a live decision and a nonblank review reason")
+    locations = split_csv(args.locations)
+    matched = matched_clones(ctx, locations)
+    ends = {loc for pair in matched["clonePairs"] for loc in pair[:2]}
+    if not ends or ends != {loc.removeprefix("./") for loc in locations}:
+        raise UsageError("use both endpoints from this run's measure --label before")
+    if not {strip_line(loc) for loc in ends} <= {strip_line(loc) for loc in record["locations"]}:
+        raise UsageError("rebind is limited to files in the original decision")
+    record.setdefault("cloneRebindings", []).append({
+        "run": ctx.run_id, "reason": args.reason, "previousKeys": record.get("cloneKeys", []),
+        "previousPairs": record.get("clonePairs", [])})
+    record.update(matched)
+    ctx.save_ledger()
+    emit(record)
+    return 0
 
 
 def clone_pair(ctx: Context, dup: dict) -> tuple:
@@ -1478,9 +1637,9 @@ def render_issue(ctx: Context, record_id: str) -> str:
             "## Details",
             str(finding.get("note") or ""),
             "",
-            "## How to close",
-            "Close this once it is handled or judged unnecessary, and record it in the ledger with",
-            f"`ledger.py set {record_id} --status closed`.",
+            "## Handoff",
+            "Leave .maintenance/dedupe/ unchanged. Report the finding ID and verification results.",
+            "A maintainer records the outcome after review.",
             "",
             f"<!-- dedupe-ledger: {record_id} -->",
             "",
@@ -1503,17 +1662,15 @@ def render_issue(ctx: Context, record_id: str) -> str:
         "## Impact",
         str(item.get("impact") or ""),
         "",
-        "## Why it awaits a decision",
-        str(item.get("reason") or ""),
+        "## Decision context",
+        str(item.get("reason") or "Confirm the approved scope with the maintainer."),
         "",
-        "## How to record the verdict",
-        "Record the outcome on a work branch, after `ledger.py preflight`:",
-        "",
-        f"- Not wanted: `ledger.py set {record_id} --status declined --reason \"<why>\"`."
-        " It will not be proposed again",
-        f"- Implemented: `ledger.py set {record_id} --status pr-open --commit <SHA> --branch <branch>"
-        " --target \"path#symbol\" --sites-before <N> --sites-after <M>`"
-        " (add `--reason \"approved: <what was decided>\"` for an item that was awaiting a decision)",
+        "## Handoff",
+        "Send code and tests only. Leave .maintenance/dedupe/ unchanged.",
+        "Preserve behavior. Stop if the rule, approval or verification is unclear.",
+        f"In the PR give {record_id}, the shared rule, target file and symbol, independent sites",
+        "before and after (include the shared definition), and checks run with results.",
+        "A maintainer records the merged PR on a separate work branch after verifying the diff.",
         "",
         f"<!-- dedupe-ledger: {record_id} -->",
         "",
@@ -1653,6 +1810,12 @@ def outcomes(items: list, run_id: str) -> dict:
     }
 
 
+def check_run_history(ctx: Context) -> None:
+    """Never resume against a missing or shortened log and lose the duplicate-run guard."""
+    if ctx.git("diff", "--quiet", "HEAD", "--", ctx.rel("runs.jsonl"), check=False).returncode:
+        raise EnvError("runs.jsonl differs from HEAD; check for a recorded run and restore history first")
+
+
 def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     state = ctx.fresh_state()
     if not state:
@@ -1662,8 +1825,18 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     scan_kind = run_scan_kind(state, args)
     if any(row.get("runId") == state["runId"] for row in read_runs(ctx)):
         raise UsageError("this run is already recorded; start a new run with preflight")
+    check_run_history(ctx)
     ledger = ctx.ledger
+    errors = validate_ledger(ledger)
+    if errors:
+        raise EnvError("validation failed: " + "; ".join(errors))
     run_id = ctx.run_id
+    pending = ledger.get("pendingRun")
+    if pending and any(pending[key] != state[key] for key in ("runId", "branch", "baseSha", "baseBranch")):
+        raise EnvError("ledger checkpoint does not belong to this run")
+    if not pending and ctx.git("diff", "--quiet", state["baseSha"], "--", ctx.rel("ledger.json"),
+                               check=False).returncode:
+        raise EnvError("unattributed ledger changes; restore the run checkpoint first")
     items = ledger["items"]
     kept = ledger["kept"]
     scan_state = state.get("scan") or {}
@@ -1673,6 +1846,7 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     row = {
         "runId": run_id,
         "mode": args.mode,
+        "recovered": state.get("recovered", False),
         "baseSha": state.get("baseSha"),
         "outcomes": outcomes(items, run_id),
         "cloneMatching": CLONE_MATCHING,
@@ -1712,6 +1886,9 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     with ctx.runs_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     # The run is over: later commands must not be attributed to it or reuse its clone evidence
+    if pending:
+        del ledger["pendingRun"]
+        write_if_changed(ctx.ledger_path, dump_json(ledger))
     state["recorded"] = True
     ctx.save_state(state)
     emit(row)
@@ -1776,7 +1953,10 @@ def build_parser() -> argparse.ArgumentParser:
     # Accepted and ignored: every run is manual now, and nothing contacts a hosting service
     p.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-gh", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--continue", dest="resume", action="store_true",
+    continuation = p.add_mutually_exclusive_group()
+    continuation.add_argument("--restart", action="store_true",
+                              help="discard unfinished checkout state on a clean work branch")
+    continuation.add_argument("--continue", dest="resume", action="store_true",
                    help="reopen a run on this work branch after its run state was lost (no reconciliation)")
     p.set_defaults(func=cmd_preflight)
 
@@ -1826,6 +2006,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sites-before", type=int, help="number of sites before consolidation (required when setting pr-open)")
     p.add_argument("--sites-after", type=int, help="number of sites after consolidation (required when setting pr-open)")
     p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("rebind", parents=[common], help="attach a reviewed D/K decision to measured pairs")
+    p.add_argument("id")
+    p.add_argument("--locations", required=True, help="all current pair endpoints, comma-separated")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_rebind)
+
+    p = sub.add_parser("unlink-recurrence", parents=[common], help="correct a mistaken recurrence link")
+    p.add_argument("id")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_unlink_recurrence)
 
     p = sub.add_parser("set-scan", parents=[common], help="update the scan record")
     p.add_argument("--mode", choices=("full", "incremental"), required=True)

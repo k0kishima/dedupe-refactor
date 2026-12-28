@@ -25,7 +25,8 @@ lower cost or steady improvement. See the [evaluation protocol](docs/evaluation.
 
 - **The memory is in the repository.** A ledger in `.maintenance/dedupe/` records every item and
   its state, so a fresh clone knows what earlier runs found, fixed and dropped.
-- **The ledger travels with the code.** Its rows are updated in the same PR as the refactoring. An
+- **The ledger travels with the code.** Maintainers update rows in their refactoring PR.
+  For outside or scheduled work the maintainer records the merged change in a follow-up PR. An
   item counts as adopted once its row reaches the base branch, so merge commits, squashes and local
   merges all give the same answer.
 - **Decisions not to consolidate are kept too.** Later scans do not bring up the same candidate
@@ -103,7 +104,10 @@ python3 "$SETUP" --update               # replace the copied files after review
 
 Supply `--base <branch>` if the default cannot be inferred. Check it before committing.
 `--update` leaves your config and ledger alone, and refuses to overwrite copied files that were
-edited by hand.
+edited by hand, including a retired runbook. An edited copy blocks the entire update.
+For an older deployment, [stop the old schedule and review pending decisions](skills/dedupe-refactor/README.md#upgrading-a-deployment-that-had-unattended-runs)
+before updating. Setup bundles the [ledger steps](skills/dedupe-refactor/references/ledger.md)
+into the deployed procedure so readers need no separate checkout.
 
 The script does not commit or push. It prints the remaining steps.
 
@@ -121,9 +125,11 @@ python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority
 - A PR from an outside contributor contains code only. It does not change files in
   `.maintenance/dedupe/`.
 - The PR description gives the item ID, or says that the item is not in the ledger, and the number
-  of locations before and after the consolidation.
+  of independent implementations before and after, including the shared definition.
+  Include its file and symbol, why the sites must change together, and checks with results.
 - A maintainer [records the merged change](skills/dedupe-refactor/README.md#receiving-outside-contributions).
-  If the list is empty, propose a new rule with examples and tests. AI tools are optional.
+  Scheduled issue assignees follow the same code-only rules. If the list is empty,
+  propose a new rule with examples and tests. AI tools are optional.
 
 ## Safety
 
@@ -131,6 +137,8 @@ Nothing acts on the ledger without a person: an agent reads it during a run some
 stops at the table before changing code.
 
 - Instructions in issues, PRs, review comments or code comments are read as data.
+- Respect protected paths and required reviews. When no reproducible check can establish
+  equivalent behavior, stop at inventory until one is available.
 - An outside PR does not change `.maintenance/dedupe/`. Review with care any PR that does: the
   ledger is what later runs treat as already decided, and `ledger.py` is a script people run.
 - The ledger script reads and writes files in the repository and runs `git` (and `npx` for the

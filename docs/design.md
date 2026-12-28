@@ -389,3 +389,25 @@ Fixed in the same change, because they also affected runs started by a person:
   branch that carries the ledger row
 - **Duration** is no longer recorded. In a run that waits for approval it measured the wait
 
+## Review corrections before the first release
+
+- **Recovery.** Creating a new ID on continuation counted one addition as zero and
+  allowed one implementation to be logged twice. The first ledger edit now carries a
+  portable checkpoint until recording. Only local state contains paths and detector
+  observations. Guessing the run from dates or the last modified item would conflate
+  same-day work. If both copies of the identity are lost the script refuses to resume.
+- **Adoption.** A maintainer verifies an implementation commit on the topic before
+  squash can replace it. The script checks ancestry and a change outside the ledger,
+  while reviewers check the substance of the diff. Only reconciliation adopts a row.
+  Outside and scheduled work uses a separate maintainer record with the merged SHA.
+  Correction archives the earlier evidence. Removing an erroneous recurrence link takes
+  its own reason because declining a proposed fix does not disprove the recurrence.
+- **Repeated fragments.** In jscpd 5.4.3, A:4 paired with both B:4 and B:25. Keeping
+  one pair hid both under `fragment-paths-v2`. The new `fragment-occurrences-v3` rule
+  keeps line-shift tolerance for unique pairs and requires exact evidence for repeated
+  ones. Ambiguity costs another inspection. A human can rebind verified earlier decisions
+  without rewriting historical measurements. Returning to line-sensitive keys everywhere
+  would reintroduce false changes after ordinary edits.
+- **Distribution.** Keep the inventory and approval rules in the skill entry point.
+  Load the ledger steps only for maintainers and inline them when deploying. A plain
+  link in the deployed copy would break for readers without the installed skill.
