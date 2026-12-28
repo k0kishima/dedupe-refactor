@@ -136,6 +136,7 @@ that directory says what to write in the PR.
 | [Design history](docs/design.md) | Why it works this way, and what was rejected |
 | [Evaluation](docs/evaluation.md) | How to test whether it helps, and what is still unproven |
 | [Contributing](CONTRIBUTING.md) | Working on this repository |
+| [Security](SECURITY.md) | Reporting a vulnerability in private |
 
 This project has not been released yet, so commands and the ledger format can still change. If you
 have an older private copy, follow the
