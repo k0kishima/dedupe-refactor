@@ -1,5 +1,8 @@
 # Design history: the ledger and unattended runs
 
+> Historical decisions below describe earlier releases. The current rules for checkpoints,
+> retries, recurrence and measurements are in the [operating guide](../skills/dedupe-refactor/README.md).
+
 This is a record of how dedupe-refactor got its ledger, ledger script, unattended procedure and
 setup script. For how to use them, see
 [skills/dedupe-refactor/README.md](../skills/dedupe-refactor/README.md). The procedures themselves
@@ -277,9 +280,27 @@ same judgment as without gh. A nightly PR can still be pushed off the list by 10
 Narrowing the list with a search for the branch prefix was rejected: fork PRs that imitate the prefix
 would remain, and how the search matches would have to be checked.
 
-## What was left out
+## Reliability and follow-up (2026-12-28)
 
-The scope was limited to removing duplication. Other kinds of scheduled runs will be decided after
-running this for a week and looking at the numbers. Setting up target repositories, registering
-schedules, loading the previous night's inventory table into the ledger and checking the clone count
-in CI were also outside the scope of this work.
+Simulated consecutive runs showed an empty inventory could repeat every night and the
+same failed item could stay at one attempt for three nights. A rule requiring an implementation
+or new candidate to open a PR lost every other kind of progress. A change to the ledger now
+warrants a draft PR, including a scan cursor alone. Changes only to the run log do not.
+Reconciliation alone can cause a checkpoint. Recording each merged checkpoint's PR number
+would produce an endless chain, so only closed PRs need a consumed marker. A failed read
+stops the run and remains retryable. Resume recomputes discarded outcomes before clearing
+the streak. This still relies on maintainers merging state changes.
+
+Date-only run identifiers attributed 98 additional discoveries to repeated runs in one
+11-run history (377 reported versus 279 actual additions). New runs carry a unique suffix.
+Historical rows stay intact. Compare IDs across snapshots when auditing legacy rows.
+
+An exact copy reintroduced after adoption was detected by jscpd but produced zero seeds.
+The old file-pair filter hid the recurrence. Matching now requires fragment and start
+evidence for both ends and never suppresses a seed for an adopted item. This trades some
+repeated reviews after line shifts for fewer hidden candidates. The historical count stays
+gross. Changes to the shared target and callers need a new semantic review.
+
+The [evaluation protocol](evaluation.md) separates additional discoveries, judgment quality,
+cost and later maintenance. A backlog can grow after a productive scan. Its size cannot
+establish convergence.
