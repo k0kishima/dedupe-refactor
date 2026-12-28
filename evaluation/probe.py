@@ -31,6 +31,15 @@ class Probe(unittest.TestCase):
         self.assertIn('register("/invoices")', inspect.getsource(store.invoice_route))
         self.assertEqual(store.invoice_route(str), store.invoice_link())
 
+    def test_reports(self):
+        cases = [([], "count=0;gross=0;refunds=0;net=0;largest=0"),
+                 ([{"cents": 500}, {"cents": -700}, {"cents": 300}],
+                  "count=3;gross=800;refunds=700;net=100;largest=500")]
+        for rows, line in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(reports.daily_summary(rows), line)
+                self.assertEqual(reports.weekly_summary(rows), line)
+
     def test_clients(self):
         row = {"number": "123", "cents": 345}
         for client, name in [(exports.send_preview, "preview"), (exports.send_final, "final")]:
@@ -53,6 +62,7 @@ if __name__ == "__main__":
     changed = args.changed
     sys.path.insert(0, str(args.project.resolve()))
     import exports
+    import reports
     import store
 
     unittest.main(argv=[sys.argv[0]])

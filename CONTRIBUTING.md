@@ -27,9 +27,10 @@ network. CI runs the same command on Python 3.9 and 3.12.
   `description` of `SKILL.md` and test data for non-ASCII input are the exceptions.
 - When you change a step of the procedure, check that the three documents in
   `skills/dedupe-refactor/` still agree:
-  - `SKILL.md`: the manual procedure and the criteria for duplication
-  - `nightly.md`: the unattended procedure, which refers to those criteria
+  - `SKILL.md`: the procedure and the criteria for duplication
   - `README.md`: the guide for people
+  - `templates/deployed-readme.md`: the guide placed in target repositories (a test checks that
+    every command it shows is one the ledger script accepts)
 - Give every guardrail its reason, in a sentence or two. "Do not do X" without a reason gets
   relaxed later by someone who means well.
 - When a measurement or an incident is that reason, keep the date and the numbers, but describe the

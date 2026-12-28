@@ -44,7 +44,7 @@ Run at least three independent trials per arm and report each trial, including f
 | C | Use the skill with a ledger, full scans |
 | D | Use the skill with a ledger, first full scan and then explicit incremental scans |
 
-For C and D set up locally with a test gate and use manual preflight with `--no-gh`.
+For C and D set up the ledger locally and start each round with `preflight` on a work branch.
 Apply the same approval policy to each table. Have a reviewer who cannot see the arm
 adjudicate proposals, count rejected ideas and approve at most one safe rule each round.
 Keep the resulting code and, where applicable, merge the ledger with it in the disposable
@@ -53,6 +53,15 @@ Record actual usage or mark it unknown.
 
 ### Reviewer key
 
+The fixture has at least one required case for each lens, and its code carries no hints about
+ownership: who decides what is written only in `docs/policies.md` inside the fixture, so a
+correct answer requires reading the design note, as the procedure asks. With the template
+detector settings jscpd 5.4.3 reports one clone, the two report summaries (25 lines).
+
+- The daily and weekly summaries are the same line for the same accounting system (lens 1, the
+  only pair a detector seeds). Share the computation and keep both entry points.
+- The two report tests build the same rows (lens 5). Sharing the setup is acceptable and low
+  priority. Leaving it is not an error.
 - The checkout, quotation and invoice must obey the same freight policy. Preserve zero
   freight at and above the inclusive threshold. Check all three boundaries.
 - Both export clients share the transport's retry contract. Verify call order, attempt cap,

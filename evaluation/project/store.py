@@ -1,4 +1,4 @@
-"""Order amounts and fees are integer cents. All channels use the retail freight contract."""
+"""Order amounts and fees are integer cents."""
 
 
 def checkout(amount):
@@ -17,12 +17,10 @@ def invoice(amount):
 
 
 def billing_expiry(day):
-    """Billing retention is set by the finance team."""
     return day + 30
 
 
 def trial_expiry(day):
-    """Trial duration is set by the growth team."""
     return day + 30
 
 
@@ -43,7 +41,6 @@ def parcel_units_mobile(weight):
 
 
 def invoice_route(register):
-    # The deployment scanner needs a literal here.
     return register("/invoices")
 
 

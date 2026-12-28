@@ -1,4 +1,4 @@
-"""Check the nightly dedupe setup script against a temporary repository and a fake skill directory."""
+"""Check the dedupe ledger setup script against a temporary repository and a fake skill directory."""
 
 import contextlib
 import hashlib
@@ -13,13 +13,13 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/dedupe-refactor/scripts/nightly_setup.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/dedupe-refactor/scripts/ledger_setup.py"
 REAL_SKILL = SCRIPT.parent.parent
 REAL_TEMPLATES = REAL_SKILL / "templates"
-spec = importlib.util.spec_from_file_location("nightly_setup", SCRIPT)
-nightly_setup = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = nightly_setup
-spec.loader.exec_module(nightly_setup)
+spec = importlib.util.spec_from_file_location("ledger_setup", SCRIPT)
+ledger_setup = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = ledger_setup
+spec.loader.exec_module(ledger_setup)
 LEDGER_SCRIPT = SCRIPT.parent / "dedupe_ledger.py"
 ledger_spec = importlib.util.spec_from_file_location("dedupe_ledger_for_setup", LEDGER_SCRIPT)
 dedupe_ledger = importlib.util.module_from_spec(ledger_spec)
@@ -41,7 +41,7 @@ first half
 
 second half – end
 """
-GENERIC = ["ledger.py", "procedure.md", "runbook.md", "README.md", "LICENSE"]
+GENERIC = ["ledger.py", "procedure.md", "README.md", "LICENSE"]
 SCHEMA_1_GENERIC = ["ledger.py", "procedure.md", "runbook.md"]
 FILES = GENERIC + [
     "vendor.json",
@@ -53,7 +53,7 @@ def git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
 
 
-class NightlySetupTest(unittest.TestCase):
+class LedgerSetupTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -64,10 +64,9 @@ class NightlySetupTest(unittest.TestCase):
         self.skill = base / "skill"
         (self.skill / "scripts").mkdir(parents=True)
         (self.skill / "templates").mkdir()
-        for name in ["config.json", "jscpd.json", "prompt.md"]:
+        for name in ["config.json", "jscpd.json"]:
             (self.skill / "templates" / name).write_bytes((REAL_TEMPLATES / name).read_bytes())
         (self.skill / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
-        (self.skill / "nightly.md").write_text("# runbook v1\n", encoding="utf-8")
         (self.skill / "scripts" / "dedupe_ledger.py").write_text("print('v1')\n", encoding="utf-8")
         (self.skill / "templates" / "deployed-readme.md").write_text("# guide v1\n", encoding="utf-8")
         (self.skill / "LICENSE").write_text("MIT License\n", encoding="utf-8")
@@ -77,7 +76,7 @@ class NightlySetupTest(unittest.TestCase):
     def run_setup(self, *args: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = nightly_setup.main(["--repo", str(self.repo), "--skill-dir", str(self.skill), *args])
+            rc = ledger_setup.main(["--repo", str(self.repo), "--skill-dir", str(self.skill), *args])
         return rc, out.getvalue(), err.getvalue()
 
     def snapshot(self) -> dict:
@@ -94,7 +93,10 @@ class NightlySetupTest(unittest.TestCase):
         return json.loads((self.target / "vendor.json").read_text(encoding="utf-8"))
 
     def make_schema_1_deployment(self) -> None:
-        """Turn the target into what an older skill left: three generic files and a schema 1 record."""
+        """Turn the target into what an older skill left: three generic files and a schema 1 record.
+
+        One of the three is runbook.md, the procedure for unattended runs, which is no longer shipped.
+        """
         self.run_setup()
         for name in set(GENERIC) - set(SCHEMA_1_GENERIC):
             (self.target / name).unlink()
@@ -117,8 +119,10 @@ class NightlySetupTest(unittest.TestCase):
         self.assertEqual(self.config()["baseBranch"], "main")
         self.assertEqual(self.config()["scan"]["exclude"],
                          json.loads((REAL_TEMPLATES / "jscpd.json").read_text())["ignore"])
-        self.assertIn("gh label create maintenance:dedupe", out)
-        self.assertIn("write the gates by hand", out)
+        self.assertEqual(sorted(self.config()), ["baseBranch", "measure", "scan", "schema"])
+        self.assertNotIn("gh ", out)
+        self.assertNotIn("label", out)
+        self.assertEqual(dedupe_ledger.validate_config(self.config(), self.config()), [])
 
     def test_rerun_changes_neither_content_nor_mtime(self) -> None:
         (self.repo / ".prettierignore").write_text("dist\n", encoding="utf-8")
@@ -169,7 +173,7 @@ class NightlySetupTest(unittest.TestCase):
         git(self.skill, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
             "commit", "-q", "--allow-empty", "-m", "skill")
         self.run_setup()
-        self.assertEqual(self.vendor()["commit"], nightly_setup.git(self.skill, "rev-parse", "HEAD"))
+        self.assertEqual(self.vendor()["commit"], ledger_setup.git(self.skill, "rev-parse", "HEAD"))
         self.assertRegex(self.vendor()["commit"], r"^[0-9a-f]{40}$")
 
     def test_missing_version_stops_before_anything_is_written(self) -> None:
@@ -190,7 +194,7 @@ class NightlySetupTest(unittest.TestCase):
         notices = [ln for ln in out.splitlines() if "source differs" in ln]
         self.assertEqual(len(notices), 1)
         self.assertIn("old-private-source", notices[0])
-        self.assertIn(nightly_setup.SOURCE_URL, notices[0])
+        self.assertIn(ledger_setup.SOURCE_URL, notices[0])
 
     def test_update_refuses_a_translated_schema_1_copy_unless_forced(self) -> None:
         self.make_schema_1_deployment()
@@ -234,7 +238,7 @@ class NightlySetupTest(unittest.TestCase):
     def test_edited_config_survives_rerun_and_update(self) -> None:
         self.run_setup()
         edited = self.config()
-        edited["caps"]["itemsPerRun"] = 3
+        edited["scan"]["fullIntervalDays"] = 7
         text = json.dumps(edited, indent=2, ensure_ascii=False) + "\n"
         (self.target / "config.json").write_text(text, encoding="utf-8")
         self.run_setup()
@@ -245,23 +249,48 @@ class NightlySetupTest(unittest.TestCase):
 
     def test_update_replaces_generic_files_and_vendor(self) -> None:
         self.run_setup()
-        (self.skill / "nightly.md").write_text("# runbook v2\n", encoding="utf-8")
+        (self.skill / "templates" / "deployed-readme.md").write_text("# guide v2\n", encoding="utf-8")
         rc, _, _ = self.run_setup()  # a plain rerun leaves the generic files alone
-        self.assertEqual((self.target / "runbook.md").read_text(), "# runbook v1\n")
+        self.assertEqual((self.target / "README.md").read_text(), "# guide v1\n")
         rc, _, _ = self.run_setup("--update")
         self.assertEqual(rc, 0)
-        self.assertEqual((self.target / "runbook.md").read_text(), "# runbook v2\n")
-        self.assertEqual(self.vendor()["files"]["runbook.md"], hashlib.sha256(b"# runbook v2\n").hexdigest())
+        self.assertEqual((self.target / "README.md").read_text(), "# guide v2\n")
+        self.assertEqual(self.vendor()["files"]["README.md"], hashlib.sha256(b"# guide v2\n").hexdigest())
+
+    def test_update_removes_the_retired_runbook(self) -> None:
+        # the procedure for unattended runs would otherwise stay next to a ledger script that no
+        # longer has its commands
+        self.make_schema_1_deployment()
+        rc, out, _ = self.run_setup("--update", "--check-only")
+        self.assertEqual(rc, 0)
+        self.assertIn("runbook.md (no longer shipped)", out)
+        self.assertTrue((self.target / "runbook.md").exists())
+        rc, _, _ = self.run_setup("--update")
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.target / "runbook.md").exists())
+        self.assertNotIn("runbook.md", self.vendor()["files"])
+
+    def test_update_keeps_an_edited_runbook_unless_forced(self) -> None:
+        self.make_schema_1_deployment()
+        (self.target / "runbook.md").write_text("our own night procedure\n", encoding="utf-8")
+        before = self.snapshot()
+        rc, _, err = self.run_setup("--update")
+        self.assertEqual(rc, 1)
+        self.assertIn("runbook.md", err)
+        self.assertEqual(self.snapshot(), before)
+        rc, _, _ = self.run_setup("--update", "--force")
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.target / "runbook.md").exists())
 
     def test_update_refuses_hand_edited_generic_file_unless_forced(self) -> None:
         self.run_setup()
         (self.target / "ledger.py").write_text("print('local fix')\n", encoding="utf-8")
-        (self.skill / "nightly.md").write_text("# runbook v2\n", encoding="utf-8")
+        (self.skill / "templates" / "deployed-readme.md").write_text("# guide v2\n", encoding="utf-8")
         rc, _, err = self.run_setup("--update")
         self.assertEqual(rc, 1)
         self.assertIn("ledger.py", err)
         self.assertEqual((self.target / "ledger.py").read_text(), "print('local fix')\n")
-        self.assertEqual((self.target / "runbook.md").read_text(), "# runbook v1\n")
+        self.assertEqual((self.target / "README.md").read_text(), "# guide v1\n")
         rc, _, _ = self.run_setup("--update", "--force")
         self.assertEqual(rc, 0)
         self.assertEqual((self.target / "ledger.py").read_text(), "print('v1')\n")
@@ -281,35 +310,16 @@ class NightlySetupTest(unittest.TestCase):
         self.assertEqual((self.repo / ".prettierignore").read_text(), "dist\n.maintenance/\n")
         self.assertFalse((self.repo / ".eslintignore").exists())
 
-    def test_print_prompt_points_at_the_runbook(self) -> None:
-        rc, out, _ = self.run_setup("--print-prompt")
-        self.assertEqual(rc, 0)
-        self.assertIn(".maintenance/dedupe/runbook.md", out)
-        self.assertLessEqual(len(out.splitlines()), 10)
-        self.assertFalse(self.target.exists())
-
-    def test_gates_follow_the_lockfile(self) -> None:
-        pkg = {"scripts": {"lint": "eslint .", "test": "vitest", "build": "next build"}}
-        (self.repo / "package.json").write_text(json.dumps(pkg), encoding="utf-8")
-        self.assertEqual(
-            [g["command"] for g in nightly_setup.detect_gates(self.repo)], ["npm run lint", "npm run test"])
-        (self.repo / "pnpm-lock.yaml").write_text("", encoding="utf-8")
-        self.run_setup()
-        self.assertEqual(self.config()["gates"], [
-            {"name": "lint", "command": "pnpm lint"},
-            {"name": "test", "command": "pnpm test"},
-        ])
-
-    def test_explicit_gates_override_detection(self) -> None:
-        self.run_setup("--gates", "make check, make test")
-        self.assertEqual([g["command"] for g in self.config()["gates"]], ["make check", "make test"])
+    def test_old_gates_option_is_accepted_and_ignored(self) -> None:
+        self.assertEqual(self.run_setup("--gates", "make check, make test")[0], 0)
+        self.assertNotIn("gates", self.config())
 
     def test_empty_ledger_matches_the_ledger_script(self) -> None:
         # The setup script keeps its own copy to run standalone; it must not drift from the ledger script
-        self.assertEqual(nightly_setup.EMPTY_LEDGER, dedupe_ledger.empty_ledger())
+        self.assertEqual(ledger_setup.EMPTY_LEDGER, dedupe_ledger.empty_ledger())
 
     def test_shipped_version_and_license_are_usable(self) -> None:
-        self.assertRegex(nightly_setup.skill_version(REAL_SKILL), r"^\d+\.\d+\.\d+$")
+        self.assertRegex(ledger_setup.skill_version(REAL_SKILL), r"^\d+\.\d+\.\d+$")
         text = (REAL_SKILL / "LICENSE").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("MIT License\n"))
         self.assertIn("The above copyright notice and this permission notice shall be included", text)
@@ -324,7 +334,22 @@ class NightlySetupTest(unittest.TestCase):
         for line in lines:
             args = re.sub(r"<[^>]+>", "1", line.split("ledger.py ", 1)[1])
             commands.append(parser.parse_args(shlex.split(args)).command)  # exits on an unknown option
-        self.assertEqual(commands, ["list", "preflight", "set", "record-run", "set"])
+        self.assertEqual(commands, ["list", "preflight", "set", "record-run", "set", "set"])
+
+    def test_documents_name_only_commands_the_ledger_script_has(self) -> None:
+        # the procedure, the guides and the script are edited separately; a removed command that a
+        # document still tells the agent to run fails only when someone follows it
+        parser = dedupe_ledger.build_parser()
+        known = set(next(a for a in parser._actions if a.dest == "command").choices)
+        for path in (REAL_SKILL / "SKILL.md", REAL_SKILL / "README.md",
+                     REAL_TEMPLATES / "deployed-readme.md", REAL_SKILL.parents[1] / "README.md"):
+            text = path.read_text(encoding="utf-8")
+            named = set(re.findall(r"(?:`|dedupe/)ledger\.py ([a-z][a-z-]+)", text))
+            with self.subTest(path.name):
+                self.assertTrue(named)
+                self.assertEqual(named - known, set())
+                self.assertNotIn("nightly.md", text)
+                self.assertNotIn("nightly_setup.py --", text)
 
     def test_update_preview_never_writes_even_with_force(self) -> None:
         self.make_schema_1_deployment()
@@ -342,11 +367,6 @@ class NightlySetupTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual(self.run_setup("--base", "trunk")[0], 0)
         self.assertEqual(self.config()["baseBranch"], "trunk")
-
-    def test_deployed_procedure_links_to_its_sibling(self) -> None:
-        (self.skill / "SKILL.md").write_text(SKILL_MD + "[nightly.md](nightly.md)")
-        self.run_setup()
-        self.assertIn("[runbook.md](runbook.md)", (self.target / "procedure.md").read_text())
 
     def test_check_only_writes_nothing(self) -> None:
         rc, out, _ = self.run_setup("--check-only")

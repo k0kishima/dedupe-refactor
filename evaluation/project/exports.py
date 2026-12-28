@@ -1,4 +1,4 @@
-"""The transport contract allows three attempts on timeout only."""
+"""Clients of the export transport."""
 
 from typing import TypedDict
 

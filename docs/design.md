@@ -1,12 +1,16 @@
-# Design history: the ledger and unattended runs
+# Design history: the ledger, and the unattended runs it no longer has
 
-> Historical decisions below describe earlier releases. The current rules for checkpoints,
-> retries, recurrence and measurements are in the [operating guide](../skills/dedupe-refactor/README.md).
+> **Unattended runs were removed on 2026-12-28.** The sections up to "Reliability and follow-up"
+> describe how they were designed and are kept as history; `nightly.md`, the run modes, the
+> reconciliation of PRs and issues, the limits and the scheduled prompt they mention no longer
+> exist. The reasons are in the last section,
+> [Remove unattended runs](#remove-unattended-runs-2026-12-28). The current rules are in the
+> [operating guide](../skills/dedupe-refactor/README.md).
 
-This is a record of how dedupe-refactor got its ledger, ledger script, unattended procedure and
-setup script. For how to use them, see
-[skills/dedupe-refactor/README.md](../skills/dedupe-refactor/README.md). The procedures themselves
-are in `SKILL.md` and `nightly.md` in the same directory.
+This is a record of how dedupe-refactor got its ledger, ledger script and setup script, and of the
+unattended procedure it had for a while. For how to use them, see
+[skills/dedupe-refactor/README.md](../skills/dedupe-refactor/README.md). The procedure itself
+is in `SKILL.md` in the same directory.
 
 The skill was developed in another repository and moved here without its Git history. That history
 contains the names of private projects, in commit messages and in old versions of the files.
@@ -304,3 +308,84 @@ gross. Changes to the shared target and callers need a new semantic review.
 The [evaluation protocol](evaluation.md) separates additional discoveries, judgment quality,
 cost and later maintenance. A backlog can grow after a productive scan. Its size cannot
 establish convergence.
+
+## Remove unattended runs (2026-12-28)
+
+An independent review before the first release ran the ledger script through simulated sequences of
+nights in temporary repositories, with a fake `gh` and jscpd 5.4.3. Most of what it found existed
+only in unattended runs:
+
+- An incremental scan that found nothing still moved the scan cursor, so it opened a ledger-only
+  PR: 4 PRs in 5 quiet nights. Closing such a PR instead of merging it produced a new one the
+  next night, every night
+- With `--no-gh`, a squash-merged ledger-only branch left on the remote blocked every later run
+- A closed nightly PR whose ledger could not be read stopped `preflight` every night, and `resume`
+  was refused too, so there was no way out
+- An item whose final gate failed was picked again on each of three nights with its attempt count
+  still at zero, because the count only survived if someone merged the failed run
+- An item already implemented by a merged outside PR was picked again
+- Path patterns in `restricted` such as `src/auth` matched nothing, silently
+
+Each could have been fixed. They were not, because the review also made the underlying problem
+plain. The ledger exists to keep human decisions: what was approved, what was declined and why,
+what was decided not to consolidate. An unattended run has no person at the table, so the agent
+treated "high" and "medium" as already approved, on priorities it had assigned itself. The
+person's judgment arrived only afterwards, as a merge or a close of a whole PR, and the script
+had to guess the decision from that. Every failure above is a case of that guess going wrong or of
+state that only survives if a person merges something they were never asked about. The review
+burden moved from choosing work to cleaning up after it.
+
+The need behind the feature is real: work done while nobody is at the keyboard. It does not need
+this skill to schedule anything. A person triages the inventory, files the items they approve as
+issues, and whatever scheduled agent the repository already runs works through issues carrying a
+given label. The approval then comes before the change and from a person, which is what the
+ledger was meant to record. `render issue` stays to print the issue body; the script neither
+creates issues nor reads them back.
+
+What was removed: `nightly.md` and the scheduled prompt; the run modes (`blocked`, `suspended`,
+`full`, `drain`, `incremental`, `checkpoint`, `noop`) and the commands `pick`, `budget`,
+`issue-candidates`, `delivery`, `resume` and `render pr`; every call to `gh`; the attempt counter;
+the limits, gates, `restricted`, issue policy and branch prefix in `config.json`. About 520 of the
+ledger script's 2,400 lines went, and so did the trust questions about fork PRs, since nothing
+reads a PR any more. `preflight` now only reconciles from Git (a `pr-open` row on the base means
+adopted), reports what a scan should cover, and opens the run.
+
+Rejected alternatives:
+
+- **Fix the failures and keep the feature.** It would have left the agent approving its own
+  proposals, and each fix added state that depends on a person merging checkpoints
+- **Keep it behind an option that is off by default.** The code, the documents and the tests for
+  it would still have to be kept correct, for a path the maintainer does not use
+- **Unattended inventory only, with no implementation.** It still writes priorities and decisions
+  not to consolidate into the ledger with nobody to confirm them, and still needs a PR per run
+- **Have the skill file the issues itself.** In a public repository each issue is a public event
+  under the owner's name; choosing which items become issues is the approval, so a person does it
+
+Fixed in the same change, because they also affected runs started by a person:
+
+- **The run state ended after 24 hours.** A run still waiting for approval could then be neither
+  recorded (no state) nor restarted (`preflight` refuses a branch whose ledger changed). The
+  state now has no time limit, is tied to the branch and closed by `record-run`, and lives in the
+  Git directory of the checkout instead of a shared temp directory. `preflight --continue`
+  reopens a run whose state was lost, without reconciling. Keeping a longer limit was rejected:
+  any limit is shorter than some review
+- **`done` could not be left.** A reviewer who reverts one item inside a PR leaves its `pr-open`
+  row to reach the base without its code, and the next reconciliation counts it as adopted for
+  good. `done` can now go back to `open` with a mandatory reason; the old commit and counts are
+  kept under `reopened`. Verifying at reconciliation that the recorded commit is on the base was
+  rejected as the fix: a squash merge gives the code a new commit, so the check would fail for
+  correct adoptions
+- **A one-line shift undid decisions.** The detector-pair key contained both start lines, so adding
+  an import above a pair made its decision stop matching (undecided went from 1 to 2 with the
+  duplicated code untouched). The key is now the two files and the fragment. The start lines had
+  been added so that a copy returning after an adoption would not be hidden; that is already
+  guaranteed by leaving adopted items out of the judged set. Rows record the rule as
+  `cloneMatching`, and the trend table marks counts made under an earlier one
+- **The trend table read as current state.** "Sites reduced" is the sum over adoptions and does
+  not fall when a copy returns. The heading now says cumulative, and two columns next to it show
+  how many adoptions were never looked at again and how many recurrences are recorded
+- **`--outside-pr` failed with one message for eight conditions**, and `--branch` did not say
+  whose branch it meant. Each refusal now names its cause, and `--branch` defaults to the work
+  branch that carries the ledger row
+- **Duration** is no longer recorded. In a run that waits for approval it measured the wait
+
