@@ -25,11 +25,12 @@ Add `-n 0` to run them in one process, for example to use a debugger.
 ## Check the code
 
 ```sh
+uv run ruff format .
 uv run ruff check .
 uv run ty check
 ```
 
-CI runs both. They cover the scripts and the tests, not `evaluation/`: the fixture contains flaws on
+CI runs all three, with `ruff format --check`. They cover the scripts and the tests, not `evaluation/`: the fixture contains flaws on
 purpose, and the probe stays independent. `ty` checks against Python 3.9, so it reports standard
 library APIs that are newer than the oldest supported version.
 
