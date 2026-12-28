@@ -575,7 +575,7 @@ class UndecidedClonesTest(LedgerTestCase):
         self.assertEqual((result["clones"], result["undecided"]), (3, 1))
         self.assertEqual(result["seeds"], ["lib/x.py:10 <=> src/a.py:20 (12L/100tok)"])
         row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "full")
-        self.assertEqual(row["cloneMatching"], "fragment-paths-v2")
+        self.assertEqual(row["cloneMatching"], "fragment-occurrences-v3")
         self.assertEqual(row["jscpd"]["before"], {"clones": 3, "undecided": 1, "duplicatedLines": 51})
         _, trend = self.cli("render", "trend")
         self.assertIn("| 3 | 1 | 51 |", trend)
@@ -611,6 +611,74 @@ class UndecidedClonesTest(LedgerTestCase):
         self.assertEqual(row["outcomes"]["newRecurrences"], 1)
         self.assertEqual((row["totals"]["recurrences"], row["totals"]["unreviewed"]), (1, 1))
         self.assertEqual(row["outcomes"]["byLens"]["2"]["sitesReduced"], 1)
+
+    @unittest.skipUnless(os.getenv("DEDUPE_REAL_JSCPD"), "optional real jscpd 5.4.3 integration")
+    def test_real_detector_fixture_and_repeated_fragment(self):
+        import shutil
+        project = SCRIPT.parents[3] / "evaluation/project"
+        shutil.copytree(project, self.work, dirs_exist_ok=True)
+        shutil.copyfile(SCRIPT.parents[1] / "templates/jscpd.json", self.dir / "jscpd.json")
+        self.commit_all("fixture")
+        self.preflight()
+        with mock.patch.dict(os.environ, {"DEDUPE_NPX": os.environ["DEDUPE_REAL_JSCPD"]}):
+            measured = self.cli_json("measure", "--label", "before")
+            self.assertEqual((measured["clones"], measured["duplicatedLines"]), (1, 15), measured)
+            body = (self.work / "reports.py").read_text().split("def weekly")[0]
+            (self.work / "reports.py").unlink()
+
+            def block(n):
+                return body.replace("daily_summary", f"fn{n}").replace(
+                    '"""Summaries sent to accounting."""', f"sentinel{n} = {n}")
+
+            (self.work / "a.py").write_text(block(0))
+            (self.work / "b.py").write_text(block(1) + "\n" + block(2))
+            measured = self.cli_json("measure", "--label", "before")
+            self.assertEqual(measured["undecided"], 2, measured)
+            locations = measured["seeds"][0].split(" (")[0].replace(" <=> ", ",")
+            self.cli_json("keep", "--title", "one pair", "--locations", locations, "--reason", "separate")
+            result = self.cli_json("measure", "--label", "after")
+            self.assertEqual((result["clones"], result["undecided"]), (2, 1), result)
+            self.assertEqual(result["seeds"], measured["seeds"][1:])
+
+    def test_one_keep_does_not_hide_a_third_site_or_ambiguous_line_shift(self):
+        self.preflight()
+        self.measure("--label", "before")
+        self.cli_json("keep", "--title", "independent", "--locations", "src/a.py:1,src/b.py:3",
+                      "--reason", "separate owners")
+        sample = '{"firstFile": {"name": "src/a.py", "start": 1}, "secondFile": {"name": "src/b.py", "start": 25}, "fragment": "one", "tokens": 70},'
+        report = FAKE_NPX.replace('"duplicates": [', '"duplicates": [' + sample).replace('"clones": 3', '"clones": 4')
+        self.npx.write_text(f"#!{sys.executable}\n" + report)
+        result = self.measure("--label", "after")
+        self.assertEqual((result["clones"], result["undecided"]), (4, 3))
+        self.assertTrue(any("src/b.py:25 " in seed for seed in result["seeds"]))
+        self.assertFalse(any("src/b.py:3 " in seed for seed in result["seeds"]))
+        self.npx.write_text(self.npx.read_text().replace('"start": 3}', '"start": 4}'))
+        self.assertEqual(self.measure("--label", "after")["undecided"], 4)
+
+    def test_repeated_fragment_inside_one_file_needs_exact_evidence(self):
+        pair = ["a:1", "a:20", "key"]
+        second = ["a:1", "a:40", "key"]
+        ledger = self.base_ledger(items=[make_item("D-0001", cloneKeys=["key"], clonePairs=[pair])])
+        self.assertEqual(dedupe_ledger.judged_clones(ledger, [pair, second]), {tuple(pair)})
+        self.assertEqual(dedupe_ledger.judged_clones(ledger, [pair, pair]), set())
+
+    def test_rebind_current_seeds_preserves_prior_decisions(self):
+        locations = ["src/a.py:8", "src/b.py:90"]
+        self.update_ledger(nextId=2, items=[make_item("D-0001", locations=locations, status="declined", reason="no")],
+                           nextKeptId=2, kept=[make_kept("K-0001", locations=locations, cloneKeys=["legacy"])])
+        self.commit_all("legacy decisions")
+        self.preflight()
+        args = ("--locations", "src/a.py:1,src/b.py:3", "--reason", "verified same rule")
+        self.assertEqual(self.cli("rebind", "D-0001", *args)[0], 2)
+        self.assertEqual(self.measure("--label", "before")["undecided"], 3)
+        self.assertEqual(self.cli("rebind", "D-0001", "--locations", "src/a.py:1", "--reason", "r")[0], 2)
+        for ident in ("D-0001", "K-0001"):
+            record = self.cli_json("rebind", ident, *args)
+            self.assertEqual(record["locations"], locations)
+            self.assertEqual(len(record["clonePairs"]), 1)
+        self.assertEqual(self.items()["D-0001"]["reason"], "no")
+        self.assertEqual(record["cloneRebindings"][0]["previousKeys"], ["legacy"])
+        self.assertEqual(self.measure("--label", "after")["undecided"], 2)
 
     def test_different_fragments_and_legacy_records_cannot_mask_a_new_clone(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001", locations=["src/a.py:1", "src/b.py:3"])],

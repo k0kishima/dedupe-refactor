@@ -81,6 +81,7 @@ External commands: git comes from PATH. npx can be replaced with the env var `DE
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import copy
 import datetime as dt
 import fnmatch
@@ -154,7 +155,7 @@ MEASURE_TIMEOUT_SEC = 180
 SEED_LIMIT = 20
 # How detector pairs are tied to ledger records (clone_key). Recorded on every run row so that the
 # undecided series is compared only within one rule
-CLONE_MATCHING = "fragment-paths-v2"
+CLONE_MATCHING = "fragment-occurrences-v3"
 _UNSET: Any = object()
 
 
@@ -641,6 +642,11 @@ def validate_ledger(ledger: dict) -> list:
             keys = record.get("cloneKeys", [])
             if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
                 errors.append("cloneKeys must be a list of strings")
+            pairs = record.get("clonePairs", [])
+            if not isinstance(pairs, list) or not all(
+                    isinstance(pair, list) and len(pair) == 3 and all(isinstance(x, str) for x in pair)
+                    for pair in pairs):
+                errors.append("clonePairs must contain two locations and a key per pair")
     return errors
 
 
@@ -1056,7 +1062,7 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     if args.recurrence_of and item_by_id(ctx, args.recurrence_of)["status"] != "done":
         raise UsageError("--recurrence-of needs an adopted item")
     ledger["items"].append({
-        "cloneKeys": matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
+        **matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
         "id": item_id, "title": args.title, "lens": args.lens, "priority": args.priority,
         "status": args.status, "locations": locations, "plan": args.plan, "impact": args.impact,
         "createdRun": run_id, "updatedRun": run_id,
@@ -1113,7 +1119,7 @@ def cmd_keep(ctx: Context, args: argparse.Namespace) -> int:
             return 0
     kept_id = _allocate(ledger["kept"], "", "K", "nextKeptId", ledger)
     ledger["kept"].append({
-        "cloneKeys": matched_clones(ctx, locations),
+        **matched_clones(ctx, locations),
         "id": kept_id, "title": args.title, "lens": args.lens, "locations": locations,
         "reason": args.reason, "status": "active", "decidedRun": ctx.run_id,
         "decidedCommit": judgment_commit(ctx), "expiredRun": None, "expiredReason": None,
@@ -1145,7 +1151,7 @@ def set_kept(ctx: Context, args: argparse.Namespace) -> int:
         record["expiredReason"] = args.reason
     else:
         record["status"] = "active"
-        record["cloneKeys"] = matched_clones(ctx, record["locations"])
+        record.update(matched_clones(ctx, record["locations"]))
         record["decidedRun"] = ctx.run_id
         record["decidedCommit"] = judgment_commit(ctx)
         record["expiredRun"] = None
@@ -1425,7 +1431,7 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     declines; jscpd is secondary. jscpd only sees token matches (lens 1), so neither the duplication
     rate nor thresholds go into the output or the records
     (targeting the rate pressures cheap moves such as wrong abstractions or extra excludes).
-    The config (jscpd.json) and version are pinned in the repository so counts compare across nights.
+    The config (jscpd.json) and version are pinned in the repository so counts compare across runs.
     The run goes on even if measurement fails, so a failure returns null and error with exit code 0.
 
     A pair is tied to a record when the record was made (clone_key, matched_clones), and only a live
@@ -1483,16 +1489,16 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
             result["clones"] = clones if isinstance(clones, int) else len(duplicates)
             lines = total.get("duplicatedLines")
             result["duplicatedLines"] = lines if isinstance(lines, int) else None
-            judged = judged_clones(ctx.ledger)
-            undecided = []
+            detected = []
             for dup in duplicates:
                 pair = clone_pair(ctx, dup)
                 ends = sorted([f"{pair[1]}:{pair[2]}", f"{pair[3]}:{pair[4]}"])
                 key = clone_key([pair[1], pair[3]], dup.get("fragment"))
                 if key:
                     evidence.append([*ends, key])
-                if key not in judged:
-                    undecided.append(pair)
+                detected.append((pair, (*ends, key)))
+            judged = judged_clones(ctx.ledger, evidence)
+            undecided = [pair for pair, identity in detected if identity not in judged]
             result["undecided"] = len(undecided)
             result["seeds"] = clone_seeds(ctx, undecided, args.changed_since)
     finally:
@@ -1530,20 +1536,54 @@ def clone_key(paths: list, fragment: str | None) -> str | None:
     return hashlib.sha256(json.dumps([sorted(paths), fragment]).encode()).hexdigest()
 
 
-def matched_clones(ctx: Context, locations: list) -> list:
-    """Keys of the pairs from this run's `measure --label before` whose two ends are both among the
-    record's locations (path and start line as the seed printed them). The start lines pick which
-    pair between two files the record is about; they are not part of the key. No evidence means no
-    automatic suppression."""
+def matched_clones(ctx: Context, locations: list) -> dict:
+    """Store the actual pairs as well as stable keys. Source text stays out of the ledger."""
     evidence = (ctx.fresh_state() or {}).get("cloneEvidence", [])
     known = {loc.removeprefix("./") for loc in locations}
-    return sorted({key for a, b, key in evidence if a in known and b in known})
+    pairs = [[a, b, key] for a, b, key in evidence if a in known and b in known]
+    return {"cloneKeys": sorted({p[2] for p in pairs}), "clonePairs": pairs}
 
 
-def judged_clones(ledger: dict) -> set:
+def judged_clones(ledger: dict, evidence: list) -> set:
+    """A unique fragment can move. Repeated fragments require unambiguous, exact endpoints.
+
+    With A:4 paired with B:4 and B:25, one decision used to hide both. If a third site
+    appeared while the first pair moved, surface both for review instead of guessing.
+    Legacy v2 keys still work for unique matches. A location alone never proves identity.
+    """
     records = [i for i in ledger["items"] if i["status"] in JUDGED_ITEM_STATUSES]
     records.extend(k for k in ledger["kept"] if k["status"] == "active")
-    return {key for record in records for key in record.get("cloneKeys", [])}
+    keys = {key for record in records for key in record.get("cloneKeys", [])}
+    exact = {tuple(p) for record in records for p in record.get("clonePairs", [])}
+    occurrences = Counter(p[2] for p in evidence)
+    identities = Counter(map(tuple, evidence))
+    return {p for p, count in identities.items() if count == 1 and p[2] in keys
+            and (occurrences[p[2]] == 1 or p in exact)}
+
+
+def cmd_rebind(ctx: Context, args: argparse.Namespace) -> int:
+    """Reattach a reviewed live decision to current seeds without changing the original verdict.
+
+    A legacy digest cannot be converted without the source fragment. Require fresh detector
+    evidence and an explicit reason. Keep the original locations for drift and audit.
+    """
+    record = kept_by_id(ctx, args.id) if KEPT_ID_RE.match(args.id) else item_by_id(ctx, args.id)
+    if record["status"] not in (*JUDGED_ITEM_STATUSES, "active") or not args.reason.strip():
+        raise UsageError("rebind requires a live decision and a nonblank review reason")
+    locations = split_csv(args.locations)
+    matched = matched_clones(ctx, locations)
+    ends = {loc for pair in matched["clonePairs"] for loc in pair[:2]}
+    if not ends or ends != {loc.removeprefix("./") for loc in locations}:
+        raise UsageError("use both endpoints from this run's measure --label before")
+    if not {strip_line(loc) for loc in ends} <= {strip_line(loc) for loc in record["locations"]}:
+        raise UsageError("rebind is limited to files in the original decision")
+    record.setdefault("cloneRebindings", []).append({
+        "run": ctx.run_id, "reason": args.reason, "previousKeys": record.get("cloneKeys", []),
+        "previousPairs": record.get("clonePairs", [])})
+    record.update(matched)
+    ctx.save_ledger()
+    emit(record)
+    return 0
 
 
 def clone_pair(ctx: Context, dup: dict) -> tuple:
@@ -1946,6 +1986,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sites-before", type=int, help="number of sites before consolidation (required when setting pr-open)")
     p.add_argument("--sites-after", type=int, help="number of sites after consolidation (required when setting pr-open)")
     p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("rebind", parents=[common], help="attach a reviewed D/K decision to measured pairs")
+    p.add_argument("id")
+    p.add_argument("--locations", required=True, help="all current pair endpoints, comma-separated")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_rebind)
 
     p = sub.add_parser("unlink-recurrence", parents=[common], help="correct a mistaken recurrence link")
     p.add_argument("id")
