@@ -1,40 +1,42 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Read and write the nightly dedupe loop's ledger without involving agent judgment.
+"""Read and write the dedupe ledger without involving agent judgment.
 
 Usage:
     python3 .maintenance/dedupe/ledger.py <command> [options]
 
 Copied into the target repository as `.maintenance/dedupe/ledger.py`. It reads and writes
-`config.json` (policy), `ledger.json` (items and scan records) and `runs.jsonl` (per-run figures)
-in the same directory. The ledger directory is where this script lives; `--dir` overrides it.
-So that it runs standalone wherever it is copied, it imports nothing outside the standard library
-and no sibling files (runs on Python 3.9).
+`config.json` (settings), `ledger.json` (items, decisions and scan records) and `runs.jsonl`
+(per-run figures) in the same directory. The ledger directory is where this script lives; `--dir`
+overrides it. So that it runs standalone wherever it is copied, it imports nothing outside the
+standard library and no sibling files (runs on Python 3.9).
 
 Source: https://github.com/k0kishima/dedupe-refactor
 
 Why the ledger lives inside the target repository under Git:
-    Cloud VMs start from a fresh clone every time, so state can only persist in the repo or on GitHub.
-    A file works the same outside GitHub, and ledger diffs are reviewed in the same PR as the code.
+    A fresh clone, another machine and another person all need what earlier runs decided. A file
+    works on any host, and ledger diffs are reviewed in the same PR as the code.
     Using issues as the ledger is rejected: it adds public events and is hard to read and write
     deterministically.
-    Keeping it outside the repository is rejected: cloud runs cannot reach it.
 
-State needed only during a run (start time, base SHA, mode, reconcile results, measurements) is
-kept in `<temp dir>/dedupe-nightly-<first 12 hex digits of the root's sha1>.json` so the working
-tree stays clean.
-Created by `preflight`; read by `measure`, `budget`, `record-run` and `render pr`.
+Every run is started by a person and stops for that person's approval. `preflight` runs on a work
+branch at the start, and `record-run` appends one row at the end. Earlier versions also had an
+unattended mode in which a scheduled agent treated high and medium items as approved. It was removed
+on 2026-12-28: the approval moved from before the change to after it, quiet nights produced state-only
+PRs for a person to merge, and a review of consecutive nights found four ways for the loop to stall or
+repeat work without leaving a record. A person who wants work done overnight can hand an approved item
+to any scheduler as an issue (`render issue`); the approval then still happens first.
 
-Manual runs (using the skill interactively) leave the same records. `preflight --manual` runs on a
-work branch, and `record-run --mode manual` appends one row. Manual runs are recorded too because
-if hand fixes drop out of the trend table, the backlog can no longer be tracked with the same
-yardstick as the nightly runs.
+State needed only during a run (run ID, base SHA, reconcile results, measurements) is kept in the
+Git directory (`git rev-parse --git-path dedupe-run.json`), so the working tree stays clean and
+the file is private to the checkout. `DEDUPE_STATE_DIR` overrides the location. The state belongs
+to the branch `preflight` ran on and has no time limit: a run that waits days for approval is still
+the same run. It ends when `record-run` records it.
 
-The ledger holds three kinds of records (schema 2):
+The ledger holds three kinds of records (schema 3):
     Item D-0001     A candidate for consolidation. It has a priority, a resolution approach and an
-                    impact, and its status decides whether it counts toward the backlog, gets picked,
-                    or goes into an issue. It ends as done (adopted), declined (a human turned it
-                    down), withdrawn (the agent withdrew it on verification) or stale (the location
+                    impact. It ends as done (adopted), declined (a person turned it down),
+                    withdrawn (the agent withdrew it on verification) or stale (the location
                     vanished or the withdrawal expired).
     Finding F-0001  An observation other than duplication (a suspected bug, etc.).
     Decision K-0001 A decision not to consolidate (`keep`). It carries the locations, the reason, and
@@ -43,35 +45,36 @@ The ledger holds three kinds of records (schema 2):
 Decisions not to consolidate are recorded because most of the decisions made during an inventory are
 of this kind, and if they survive only in conversation, the next full scan finds the same candidate
 and has to decide again (on 2026-12-04, in a TypeScript monorepo of about 73,000 lines, most of the
-decisions of a scan by 5 scan agents and about 520,000 tokens were of this kind). They are a separate record rather than a new item status
-because something that never became a candidate (excluded before it reached the table) has no
-priority or resolution approach, and mixing it into items would leave a path by which it is counted
-as a candidate somewhere in the backlog, pick or issue.
+decisions of a scan by 5 scan agents and about 520,000 tokens were of this kind). They are a separate
+record rather than a new item status because something that never became a candidate (excluded before
+it reached the table) has no priority or resolution approach, and mixing it into items would leave a
+path by which it is counted as a candidate somewhere in the backlog.
 
 declined and withdrawn are kept apart so that the declined total in the trend table counts human
-decisions only. The declined total is read as a signal to revisit exclusions or `restricted`, so
-mixing in what the agent dropped on its own verification would give a false signal (on 2026-12-04,
-in a TypeScript monorepo of about 73,000 lines, 3 items dropped by the verification after approval
-and before implementation could only be recorded as declined, and the declined total showed 3). Distinguishing them by the reason field is
-rejected: every aggregate that counts by status (totals, list --status, reconciliation) would have
-to look at the distinction, and missing it would mix them silently. Like a decision not to
-consolidate, a withdrawal expires when the locations change substantially after the decision (it
-becomes stale, and the next scan revisits it). A human rejection never expires (it does not move
-until a human sets it back to open).
+decisions only. The declined total is read as a signal to revisit the exclusions, so mixing in what
+the agent dropped on its own verification would give a false signal (on 2026-12-04, in a TypeScript
+monorepo of about 73,000 lines, 3 items dropped by the verification after approval and before
+implementation could only be recorded as declined, and the declined total showed 3). Distinguishing
+them by the reason field is rejected: every aggregate that counts by status would have to look at the
+distinction, and missing it would mix them silently. Like a decision not to consolidate, a withdrawal
+expires when the locations change substantially after the decision (it becomes stale, and the next
+scan revisits it). A human rejection never expires (it does not move until a person sets it back to
+open).
 
-A schema 1 ledger is read as schema 2 on load, with missing fields filled with defaults. Writing it
-makes it schema 2. An older ledger.py rejects a schema 2 ledger at validation, so a copy that was not
-updated stops rather than proceeding silently. For items that were recorded as declined back in
-schema 1, when they were really withdrawals, use `migrate --withdrawn <ID,...>` to reassign them.
-The ledger cannot tell which ones were human decisions, so a human specifies the IDs.
+Schema 1 and 2 ledgers are read as schema 3 on load, and writing makes them schema 3. Schema 3 drops
+the bookkeeping of unattended runs (`reconciledPrs`, `declinedStreak`) and changes how detector pairs
+are matched to decisions (`cloneMatching` in runs.jsonl). An older ledger.py rejects a schema 3 ledger
+at validation, so a copy that was not updated stops rather than proceeding with the old rules. Keys of
+`config.json` that only unattended runs used (`gates`, `caps`, `restricted`, `issues`,
+`branchPrefix`) are ignored. For items that were recorded as declined back in schema 1, when they were
+really withdrawals, use `migrate --withdrawn <ID,...>` to reassign them.
 
 Stdout is JSON unless specified otherwise. Exit codes: 0 = success, 1 = environment or validation
 failure, 2 = usage error or disallowed state transition. Every command accepts `--now ISO` so that
-time-dependent decisions (full-scan due date and elapsed minutes) can be pinned in tests.
+time-dependent decisions (the full-scan due date) can be pinned in tests.
 
-External commands: git comes from PATH. gh can be replaced with the env var `DEDUPE_GH` (default
-`gh`), npx with `DEDUPE_NPX` (default `npx`). When gh is missing, fails, or `--no-gh` is given, it
-reports `ghAvailable: false` and continues with whatever Git alone can determine.
+External commands: git comes from PATH. npx can be replaced with the env var `DEDUPE_NPX` (default
+`npx`). The script never contacts a hosting service.
 """
 
 from __future__ import annotations
@@ -96,15 +99,15 @@ from typing import Any
 # not overwritten after deployment, so a change to the ledger's shape does not raise the config schema
 # (raising it would make the deployed config.json fail validation and stop preflight)
 CONFIG_SCHEMA = 1
-LEDGER_SCHEMA = 2
+LEDGER_SCHEMA = 3
 # Schemas of old ledgers that can be converted to the current shape on load
-UPGRADABLE_SCHEMAS = (1,)
+UPGRADABLE_SCHEMAS = (1, 2)
+# Top-level keys that only unattended runs wrote. Dropped on load so that they do not linger
+RETIRED_LEDGER_KEYS = ("reconciledPrs", "declinedStreak")
 ITEM_STATUSES = ("open", "pr-open", "done", "declined", "withdrawn", "needs-decision", "stale")
 FINDING_STATUSES = ("open", "issue", "closed")
 KEPT_STATUSES = ("active", "expired")
 PRIORITIES = ("high", "medium", "low")
-PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
-ISSUE_MODES = ("off", "needs-decision")
 ITEM_ID_RE = re.compile(r"^D-(\d{4,})$")
 FINDING_ID_RE = re.compile(r"^F-(\d{4,})$")
 KEPT_ID_RE = re.compile(r"^K-(\d{4,})$")
@@ -116,13 +119,16 @@ JUDGMENT_CHURN_RATIO = 0.5
 # clone count. stale means the location vanished or a withdrawal expired, and counts as not handled
 JUDGED_ITEM_STATUSES = ("open", "pr-open", "declined", "withdrawn", "needs-decision")
 
-# Allowed state transitions. done means adopted and is terminal. declined is a human rejection, so it
-# never moves unless a human explicitly sets it back to open (a guard against re-proposing it). withdrawn
-# is what the agent withdrew on verification, and it can only be entered from open (needs-decision awaits
-# a human decision, so the agent does not withdraw it; pr-open is reverted to open first and then
-# withdrawn). withdrawn -> stale is expiry, and only reconciliation does it. needs-decision -> pr-open
-# is allowed only when a human approved it in the table and implemented it manually (it needs --reason
-# and is refused inside an unattended run; cmd_set)
+# Allowed state transitions. declined is a human rejection, so it never moves unless a person
+# explicitly sets it back to open (a guard against re-proposing it). withdrawn is what the agent
+# withdrew on verification, and it can only be entered from open (needs-decision awaits a human
+# decision, so the agent does not withdraw it; pr-open is reverted to open first and then withdrawn).
+# withdrawn -> stale is expiry, and only reconciliation does it. needs-decision -> pr-open needs
+# --reason recording the person's approval (cmd_set).
+# done -> open corrects an adoption that did not hold: the ledger row reaches the base branch even when
+# a reviewer reverted that item's commit inside the PR, and without a way back the item stayed adopted
+# and counted forever. It needs --reason and keeps a `reopened` record. A copy that came back after a
+# real adoption is not this case: record it as a new item with `add --recurrence-of`.
 TRANSITIONS = {
     "open": ("pr-open", "needs-decision", "stale", "declined", "withdrawn"),
     "pr-open": ("open", "done", "declined"),
@@ -130,49 +136,25 @@ TRANSITIONS = {
     "declined": ("open",),
     "withdrawn": ("open",),
     "stale": ("open",),
-    "done": (),
+    "done": ("open",),
 }
 
 # Defaults for config.json. Missing keys are filled from here (dicts merge one level at a time,
-# lists are replaced).
-# caps are proxies for token consumption during a run. Neither the agent nor the script can read
-# token usage, so the run stops on countable things (items, elapsed minutes, scan agents, issues,
-# attempts, consecutive declines)
+# lists are replaced). Unknown keys are ignored, so a config.json deployed by an earlier version
+# keeps working
 DEFAULT_CONFIG: dict = {
     "schema": CONFIG_SCHEMA,
     "baseBranch": "main",
-    "branchPrefix": "claude/nightly-dedupe-",
-    "gates": [],
     "scan": {"exclude": ["**/node_modules/**"], "fullIntervalDays": 30, "incrementalMaxFiles": 80},
-    "caps": {
-        "itemsPerRun": 8,
-        "minutes": 90,
-        "scanAgents": 5,
-        "issuesPerRun": 3,
-        "maxAttempts": 2,
-        "maxDeclinedStreak": 2,
-    },
-    "restricted": [],
-    "issues": {
-        "mode": "needs-decision",
-        "label": "maintenance:dedupe",
-        "approveLabel": "maintenance:approved",
-    },
     "measure": {"tool": "jscpd", "version": "5.4.3", "config": "jscpd.json"},
 }
 
 MEASURE_TIMEOUT_SEC = 180
 SEED_LIMIT = 20
-# How many PRs reconciliation (R2 of reconcile) looks at. gh's --limit also counts fork PRs and
-# unrelated PRs, so with a small value an outsider could push nightly PRs off the list just by opening
-# many PRs, and pending PRs (blocked) and rejections would be missed. gh fetches 100 at a time, so 1000
-# means at most 10 fetches, which is expected to fit in the timeout of gh_json (60 seconds). On a
-# timeout, ghAvailable is false and R2', which looks only at branches on origin, takes over, which errs
-# on the safe side. 1000 or more newer PRs can still push a nightly PR off the list
-PR_LIST_LIMIT = 1000
-# Carry over the run state's runId only within this window after preflight (so items' createdRun stays
-# on the same run even if the run crosses midnight; stale state files are not used)
-RUN_STATE_MAX_AGE = dt.timedelta(hours=24)
+# How detector pairs are tied to ledger records (clone_key). Recorded on every run row so that the
+# undecided series is compared only within one rule
+CLONE_MATCHING = "fragment-paths-v2"
+_UNSET: Any = object()
 
 
 class UsageError(Exception):
@@ -226,9 +208,9 @@ def run(cmd: list, cwd: Path | None = None, timeout: float | None = 60) -> subpr
     )
 
 
-def state_dir() -> str:
-    """Location of the run state file. Kept outside the repository so the working tree stays clean."""
-    return tempfile.gettempdir()
+def state_dir() -> str | None:
+    """An explicit location for the run state (`DEDUPE_STATE_DIR`). None means the Git directory."""
+    return os.environ.get("DEDUPE_STATE_DIR") or None
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -293,6 +275,8 @@ class Context:
         self._ledger: dict | None = None
         self.ledger_schema_on_disk: Any = None
         self._state: dict | None = None
+        self._fresh: Any = _UNSET
+        self._state_path: Path | None = None
 
     def _find_root(self) -> Path:
         try:
@@ -338,10 +322,6 @@ class Context:
         return self._config
 
     @property
-    def caps(self) -> dict:
-        return self.config["caps"]
-
-    @property
     def ledger(self) -> dict:
         if self._ledger is None:
             self._ledger = self.load_ledger()
@@ -366,8 +346,20 @@ class Context:
 
     @property
     def state_path(self) -> Path:
-        digest = hashlib.sha1(str(self.root).encode("utf-8")).hexdigest()[:12]
-        return Path(state_dir()) / f"dedupe-nightly-{digest}.json"
+        """Where the run state is kept. Inside the Git directory, so it is per checkout (each worktree
+        has its own), outside the working tree, and not in a temp directory that other users of the
+        machine can write to."""
+        if self._state_path is None:
+            digest = hashlib.sha1(str(self.root).encode("utf-8")).hexdigest()[:12]
+            override = state_dir()
+            proc = None if override else self.git("rev-parse", "--git-path", "dedupe-run.json", check=False)
+            if override:
+                self._state_path = Path(override) / f"dedupe-run-{digest}.json"
+            elif proc.returncode == 0 and proc.stdout.strip():
+                self._state_path = (self.root / proc.stdout.strip()).resolve()
+            else:
+                self._state_path = Path(tempfile.gettempdir()) / f"dedupe-run-{digest}.json"
+        return self._state_path
 
     @property
     def changed_path(self) -> Path:
@@ -384,20 +376,27 @@ class Context:
 
     def save_state(self, state: dict) -> None:
         self._state = state
+        self._fresh = _UNSET
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
         write_if_changed(self.state_path, dump_json(state))
 
     def fresh_state(self) -> dict | None:
-        """Return the run state only if it is within RUN_STATE_MAX_AGE of preflight."""
-        state = self.state
-        if not state or not state.get("startedAt"):
-            return None
-        try:
-            started = parse_time(state["startedAt"])
-        except UsageError:
-            return None
-        if self.now - started > RUN_STATE_MAX_AGE or self.now < started - dt.timedelta(minutes=5):
-            return None
-        return state
+        """Return the run state only while it belongs to the run in progress on this branch.
+
+        The run is the one `preflight` started: same branch, its base commit still in this history,
+        and not yet recorded by `record-run`. There is no time limit. A limit of 24 hours used to end
+        the state while a person was still deciding on the table, after which the run could neither
+        be recorded nor restarted (preflight refuses a branch whose ledger already changed).
+        """
+        if self._fresh is _UNSET:
+            state = self.state
+            fresh = None
+            if state and state.get("runId") and state.get("baseSha") and not state.get("recorded"):
+                current = self.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+                if state.get("branch") == current and self.is_ancestor(state["baseSha"]):
+                    fresh = state
+            self._fresh = fresh
+        return self._fresh
 
     @property
     def run_id(self) -> str:
@@ -415,8 +414,6 @@ def empty_ledger() -> dict:
         "nextFindingId": 1,
         "nextKeptId": 1,
         "scan": {"lastFullScanAt": None, "lastFullScanCommit": None, "lastScanCommit": None},
-        "reconciledPrs": [],
-        "declinedStreak": 0,
         "items": [],
         "findings": [],
         "kept": [],
@@ -426,9 +423,9 @@ def empty_ledger() -> dict:
 def normalize_ledger(data: dict) -> dict:
     """Fill missing top-level keys with defaults and read an old schema as the current shape.
 
-    validate checks the shape. Going from schema 1 to 2 added only `nextKeptId` and `kept`, and
-    filling them with defaults changes no meaning, so an old ledger is read as the current one
-    without a migration command.
+    validate checks the shape. Schema 2 added `nextKeptId` and `kept`; schema 3 dropped the keys in
+    RETIRED_LEDGER_KEYS. Neither changes what a record means, so an old ledger is read as the current
+    one without a migration command.
     """
     ledger = empty_ledger()
     ledger.update(data)
@@ -438,6 +435,9 @@ def normalize_ledger(data: dict) -> dict:
     ledger["scan"] = scan
     if ledger.get("schema") in UPGRADABLE_SCHEMAS:
         ledger["schema"] = LEDGER_SCHEMA
+    if ledger.get("schema") == LEDGER_SCHEMA:
+        for key in RETIRED_LEDGER_KEYS:
+            ledger.pop(key, None)
     return ledger
 
 
@@ -456,17 +456,8 @@ def validate_config(raw: Any, config: dict) -> list:
         return ["config.json top level is not an object"]
     if config.get("schema") != CONFIG_SCHEMA:
         errors.append(f"config.schema must be {CONFIG_SCHEMA}")
-    for key in ("baseBranch", "branchPrefix"):
-        if not isinstance(config.get(key), str) or not config[key]:
-            errors.append(f"config.{key} must be a non-empty string")
-    gates = config.get("gates")
-    if not isinstance(gates, list):
-        errors.append("config.gates must be an array")
-    else:
-        for i, gate in enumerate(gates):
-            if not (isinstance(gate, dict) and isinstance(gate.get("name"), str)
-                    and isinstance(gate.get("command"), str) and gate["command"].strip()):
-                errors.append(f"config.gates[{i}] must have name and command (strings)")
+    if not isinstance(config.get("baseBranch"), str) or not config["baseBranch"]:
+        errors.append("config.baseBranch must be a non-empty string")
     scan = config.get("scan")
     if not isinstance(scan, dict):
         errors.append("config.scan must be an object")
@@ -477,26 +468,6 @@ def validate_config(raw: Any, config: dict) -> list:
             errors.append("config.scan.fullIntervalDays must be an integer >= 1")
         if not _is_int(scan.get("incrementalMaxFiles"), 0):
             errors.append("config.scan.incrementalMaxFiles must be an integer >= 0")
-    caps = config.get("caps")
-    if not isinstance(caps, dict):
-        errors.append("config.caps must be an object")
-    else:
-        for key in DEFAULT_CONFIG["caps"]:
-            minimum = 0 if key == "issuesPerRun" else 1
-            if not _is_int(caps.get(key), minimum):
-                errors.append(f"config.caps.{key} must be an integer of {minimum} or more")
-    restricted = config.get("restricted")
-    if not (isinstance(restricted, list) and all(isinstance(r, str) for r in restricted)):
-        errors.append("config.restricted must be an array of strings")
-    issues = config.get("issues")
-    if not isinstance(issues, dict):
-        errors.append("config.issues must be an object")
-    else:
-        if issues.get("mode") not in ISSUE_MODES:
-            errors.append(f"config.issues.mode must be one of ({' / '.join(ISSUE_MODES)})")
-        for key in ("label", "approveLabel"):
-            if not isinstance(issues.get(key), str) or not issues[key]:
-                errors.append(f"config.issues.{key} must be a non-empty string")
     measure = config.get("measure")
     if not isinstance(measure, dict):
         errors.append("config.measure must be an object")
@@ -517,11 +488,6 @@ def validate_ledger(ledger: dict) -> list:
     for key in ("nextId", "nextFindingId", "nextKeptId"):
         if not _is_int(ledger.get(key), 1):
             errors.append(f"ledger.{key} must be an integer >= 1")
-    if not _is_int(ledger.get("declinedStreak"), 0):
-        errors.append("ledger.declinedStreak must be an integer >= 0")
-    prs = ledger.get("reconciledPrs")
-    if not (isinstance(prs, list) and all(_is_int(n, 1) for n in prs)):
-        errors.append("ledger.reconciledPrs must be an array of PR numbers")
     scan = ledger.get("scan")
     for key in ("lastFullScanAt", "lastFullScanCommit", "lastScanCommit"):
         if scan.get(key) is not None and not isinstance(scan.get(key), str):
@@ -556,7 +522,7 @@ def validate_ledger(ledger: dict) -> list:
             errors.append(f"{where}.title must be a string")
         if not _is_int(item.get("lens"), 1):
             errors.append(f"{where}.lens must be an integer >= 1")
-        if not _is_int(item.get("attempts"), 0):
+        if item.get("attempts") is not None and not _is_int(item.get("attempts"), 0):
             errors.append(f"{where}.attempts must be an integer >= 0")
         if item.get("issue") is not None and not _is_int(item.get("issue"), 1):
             errors.append(f"{where}.issue must be an issue number or null")
@@ -639,136 +605,37 @@ def validate_ledger(ledger: dict) -> list:
     return errors
 
 
-# ---------------------------------------------------------------- gh
-
-
-def gh_json(ctx: Context, args: list) -> Any:
-    """Run gh and return its JSON. Returns None if gh is missing, fails, or does not print JSON."""
-    gh = os.environ.get("DEDUPE_GH", "gh")
-    try:
-        proc = run([gh, *args], cwd=ctx.root, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-
-
 # ---------------------------------------------------------------- Reconciliation
 
 
-def reconcile(ctx: Context, ledger: dict, use_gh: bool = True) -> dict:
-    """Feed the outcomes of earlier runs back into the ledger. Order matters, so run R1 through R4.
+def reconcile(ctx: Context, ledger: dict) -> dict:
+    """Feed the outcomes of earlier runs back into the ledger, using only what Git shows.
 
     R1 adoption: items that are `pr-open` in the base branch's ledger become `done`. Ledger updates
-       ride in the same PR as the implementation, so if the ledger line reached the base together with
-       the code, it was adopted. Merge commits, squash and local merges all give the same verdict, and it
-       works without gh. Judging by PR state would mistake a PR closed after a local merge for a
-       rejection, and ancestry checks fail after a squash. Any adoption resets the decline streak to 0.
-    R2 rejection (with gh): of nightly PRs, `OPEN` ones are pending (grounds for blocked).
-       For unprocessed `CLOSED` ones, read the PR-side ledger from `refs/pull/N/head` (readable even
-       after the branch is deleted) and set items that are `pr-open` with that head on the PR side to
-       `declined` unless they are `done` on the base. This is the only path that carries a human
-       rejection to the next run; such items are never proposed again.
-       Runs after R1 so that items made `done` by a local merge are not turned back into `declined`.
-       Remaining items, findings and decisions not to consolidate that exist only on the PR side are
-       imported (an entry with the same ID and title is not added twice). What the human turned down
-       was the implementation, not the judgments made during the scan.
-       A nightly PR is only a PR whose branch name starts with `branchPrefix` and whose
-       `isCrossRepository` is `false`. Anyone can pick any branch name, so identifying by name alone
-       would let an outsider stop unattended runs (blocked / suspended) with a PR from a fork, and
-       put items and decisions they wrote into the ledger. A branch in the same repository can only
-       be created by someone with write access.
-       Fork PRs count toward none of pending, import, rejection, the decline streak or
-       `reconciledPrs`; only the numbers of the `OPEN` ones are returned in `ignoredPrs` to let a
-       human know.
-       A PR whose `isCrossRepository` field is missing or not a boolean is treated like a fork
-       (treating it as before would leave the hole). When an old gh fails because it does not know
-       the field, the result is `ghAvailable: false` and R2', which looks only at branches on
-       origin, takes over, which errs on the safe side.
-       Identifying by the author's permissions is rejected: it adds API calls and misses nightly
-       PRs opened under a bot account.
-    R2' pending (without gh): remote nightly branches that are neither ancestors of the base nor
-       named in any item's `branch` cannot be checked, so they are treated as pending.
-    R3 issue outcomes (with gh): for `needs-decision` items, handed to a human because they could not
-       be implemented automatically, closing the issue is the verdict. Closed as not planned →
-       `declined`, closed as completed → `done`, still open with the approve label → `open`
-       (attempts reset to 0).
-       A finding becomes `closed` once its issue is closed.
-    R4 vanished locations: `open` / `needs-decision` items none of whose location files exist become
+       ride in the same branch as the implementation, so if the ledger line reached the base, the
+       work was merged. Merge commits, squash and local merges all give the same verdict. Judging by
+       PR state would mistake a PR closed after a local merge for a rejection, and ancestry checks
+       fail after a squash. The row can arrive without its code when a reviewer reverts one item
+       inside the PR; that is corrected by hand with `set <ID> --status open --reason ...`.
+    R2 vanished locations: `open` / `needs-decision` items none of whose location files exist become
        `stale`.
-    R5 expiry of decisions: active decisions not to consolidate, and withdrawn items, whose locations
+    R3 expiry of decisions: active decisions not to consolidate, and withdrawn items, whose locations
        changed substantially after the decision (judgment_drift) get the decision set to `expired`
        and the item set to `stale`. The next scan revisits them.
 
-    The same input gives the same result, and processed PRs are skipped via `reconciledPrs`, so
-    repeated runs grow neither the items nor the decline streak.
+    A rejection is recorded by the person who made it (`set <ID> --status declined`). Earlier versions
+    also read rejections from closed PRs of unattended runs; that went away with those runs.
+    The same input gives the same result.
     """
-    config = ctx.config
     run_id = ctx.run_id
-    result: dict = {
-        "done": [],
-        "declined": [],
-        "imported": [],
-        "reopened": [],
-        "stale": [],
-        "expired": [],
-        "pendingPrs": [],
-        "ignoredPrs": [],
-        "unreadablePrs": [],
-        "ghAvailable": False,
-    }
+    result: dict = {"done": [], "stale": [], "expired": []}
 
-    # R1
     for item in ledger["items"]:
         if item.get("status") == "pr-open":
             item["status"] = "done"
             item["updatedRun"] = run_id
             result["done"].append(item["id"])
-    if result["done"]:
-        ledger["declinedStreak"] = 0
 
-    prefix = config["branchPrefix"]
-    prs = gh_json(ctx, ["pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
-                        "--json", "number,state,headRefName,headRefOid,isCrossRepository"]) if use_gh else None
-    gh_available = isinstance(prs, list)
-    result["ghAvailable"] = gh_available
-
-    if gh_available:
-        # R2
-        prefixed = [p for p in prs if isinstance(p, dict) and isinstance(p.get("number"), int)
-                    and str(p.get("headRefName", "")).startswith(prefix)]
-        for pr in sorted(prefixed, key=lambda p: p["number"]):
-            number, state, head = pr["number"], pr.get("state"), pr.get("headRefName")
-            if pr.get("isCrossRepository") is not False:
-                if state == "OPEN":
-                    result["ignoredPrs"].append(number)
-                continue
-            if state == "OPEN":
-                result["pendingPrs"].append(number)
-                continue
-            if number in ledger["reconciledPrs"]:
-                continue
-            if state == "CLOSED":
-                pr_ledger = read_pr_ledger(ctx, number)
-                if pr_ledger is None or validate_ledger(pr_ledger):
-                    result["unreadablePrs"].append(number)
-                    continue  # Retry on the next run. A failed read says nothing about adoption.
-                if merge_closed_pr(ledger, pr_ledger, number, head, run_id, result):
-                    ledger["declinedStreak"] += 1
-                ledger["reconciledPrs"] = sorted(set(ledger["reconciledPrs"]) | {number})
-            # MERGED needs no bookkeeping. Recording each merged checkpoint would
-            # itself require another checkpoint forever.
-        # R3
-        reconcile_issues(ctx, ledger, run_id, result)
-    else:
-        # R2'
-        result["pendingPrs"].extend(pending_remote_branches(ctx, ledger))
-
-    # R4
     for item in ledger["items"]:
         if item.get("status") not in ("open", "needs-decision"):
             continue
@@ -779,7 +646,6 @@ def reconcile(ctx: Context, ledger: dict, use_gh: bool = True) -> dict:
             item["updatedRun"] = run_id
             result["stale"].append(item["id"])
 
-    # R5
     for record in ledger["kept"]:
         if record.get("status") != "active":
             continue
@@ -843,53 +709,6 @@ def judgment_drift(ctx: Context, locations: list, commit: str | None) -> str | N
     return None
 
 
-def read_pr_ledger(ctx: Context, number: int) -> dict | None:
-    fetched = ctx.git("fetch", "--quiet", "origin", f"refs/pull/{number}/head", check=False)
-    if fetched.returncode != 0:
-        return None
-    shown = ctx.git("show", f"FETCH_HEAD:{ctx.rel('ledger.json')}", check=False)
-    if shown.returncode != 0:
-        return None
-    try:
-        data = json.loads(shown.stdout)
-    except json.JSONDecodeError:
-        return None
-    return normalize_ledger(data) if isinstance(data, dict) else None
-
-
-def _same_item(base_items: list, item: dict) -> dict | None:
-    """The base item matching a PR-side item: same ID and title first, then same title and locations."""
-    for base in base_items:
-        if base.get("id") == item.get("id") and base.get("title") == item.get("title"):
-            return base
-    for base in base_items:
-        if base.get("title") == item.get("title") and \
-                sorted(base.get("locations") or []) == sorted(item.get("locations") or []):
-            return base
-    return None
-
-
-def _same_finding(base_findings: list, finding: dict) -> dict | None:
-    for base in base_findings:
-        if base.get("id") == finding.get("id") and base.get("title") == finding.get("title"):
-            return base
-    for base in base_findings:
-        if base.get("title") == finding.get("title") and base.get("location") == finding.get("location"):
-            return base
-    return None
-
-
-def _same_kept(base_kept: list, record: dict) -> dict | None:
-    for base in base_kept:
-        if base.get("id") == record.get("id") and base.get("title") == record.get("title"):
-            return base
-    for base in base_kept:
-        if base.get("title") == record.get("title") and \
-                sorted(base.get("locations") or []) == sorted(record.get("locations") or []):
-            return base
-    return None
-
-
 def _allocate(records: list, wanted: str, prefix: str, next_key: str, ledger: dict) -> str:
     """Return wanted if it is free, else a new ID on collision, and advance the next number."""
     used = {r.get("id") for r in records}
@@ -902,113 +721,7 @@ def _allocate(records: list, wanted: str, prefix: str, next_key: str, ledger: di
     return wanted
 
 
-def merge_closed_pr(ledger: dict, pr_ledger: dict, number: int, head: str, run_id: str, result: dict) -> bool:
-    """Merge the ledger of a PR closed without merging into the base; return whether anything was declined."""
-    declined_any = False
-    ledger["nextId"] = max(ledger["nextId"], pr_ledger.get("nextId") or 1)
-    ledger["nextFindingId"] = max(ledger["nextFindingId"], pr_ledger.get("nextFindingId") or 1)
-    ledger["nextKeptId"] = max(ledger["nextKeptId"], pr_ledger.get("nextKeptId") or 1)
-    for item in sorted((i for i in pr_ledger.get("items") or [] if isinstance(i, dict)),
-                       key=lambda i: str(i.get("id"))):
-        same = _same_item(ledger["items"], item)
-        implemented = item.get("status") == "pr-open" and item.get("branch") == head
-        if implemented:
-            if same is not None and same.get("status") in ("done", "declined"):
-                continue  # adopted via a local merge, or the decline is already recorded
-            target = same
-            if target is None:
-                target = copy.deepcopy(item)
-                target["id"] = _allocate(ledger["items"], str(item.get("id")), "D", "nextId", ledger)
-                ledger["items"].append(target)
-            target["status"] = "declined"
-            target["reason"] = f"PR #{number} was closed without merging"
-            target["pr"] = number
-            target["updatedRun"] = run_id
-            result["declined"].append(target["id"])
-            declined_any = True
-        elif item.get("status") in ("open", "needs-decision", "withdrawn") and same is None:
-            imported = copy.deepcopy(item)
-            imported["id"] = _allocate(ledger["items"], str(item.get("id")), "D", "nextId", ledger)
-            ledger["items"].append(imported)
-            result["imported"].append(imported["id"])
-    for finding in sorted((f for f in pr_ledger.get("findings") or [] if isinstance(f, dict)),
-                          key=lambda f: str(f.get("id"))):
-        if _same_finding(ledger["findings"], finding) is not None:
-            continue
-        imported = copy.deepcopy(finding)
-        imported["id"] = _allocate(ledger["findings"], str(finding.get("id")), "F", "nextFindingId", ledger)
-        ledger["findings"].append(imported)
-        result["imported"].append(imported["id"])
-    for record in sorted((k for k in pr_ledger.get("kept") or [] if isinstance(k, dict)),
-                         key=lambda k: str(k.get("id"))):
-        if _same_kept(ledger["kept"], record) is not None:
-            continue
-        imported = copy.deepcopy(record)
-        imported["id"] = _allocate(ledger["kept"], str(record.get("id")), "K", "nextKeptId", ledger)
-        ledger["kept"].append(imported)
-        result["imported"].append(imported["id"])
-    ledger["items"].sort(key=lambda i: id_number(str(i.get("id"))))
-    ledger["findings"].sort(key=lambda f: id_number(str(f.get("id"))))
-    ledger["kept"].sort(key=lambda k: id_number(str(k.get("id"))))
-    return declined_any
-
-
-def reconcile_issues(ctx: Context, ledger: dict, run_id: str, result: dict) -> None:
-    approve = ctx.config["issues"]["approveLabel"]
-    for item in ledger["items"]:
-        if item.get("status") != "needs-decision" or not item.get("issue"):
-            continue
-        issue = gh_json(ctx, ["issue", "view", str(item["issue"]), "--json", "state,stateReason,labels"])
-        if not isinstance(issue, dict):
-            continue
-        state, reason = issue.get("state"), issue.get("stateReason")
-        labels = {lbl.get("name") for lbl in issue.get("labels") or [] if isinstance(lbl, dict)}
-        if state == "CLOSED" and reason == "NOT_PLANNED":
-            item["status"] = "declined"
-            item["reason"] = f"issue #{item['issue']} was closed as not planned"
-            result["declined"].append(item["id"])
-        elif state == "CLOSED" and reason == "COMPLETED":
-            item["status"] = "done"
-            result["done"].append(item["id"])
-        elif state == "OPEN" and approve not in labels and item.get("approvalConsumed"):
-            # A persistent label must not reset the attempt cap on every subsequent night.
-            item.pop("approvalConsumed")
-        elif state == "OPEN" and approve in labels and not item.get("approvalConsumed"):
-            item["approvalConsumed"] = True
-            item["status"] = "open"
-            item["attempts"] = 0
-            item["reason"] = None
-            result["reopened"].append(item["id"])
-        else:
-            continue
-        item["updatedRun"] = run_id
-    for finding in ledger["findings"]:
-        if finding.get("status") == "closed" or not finding.get("issue"):
-            continue
-        issue = gh_json(ctx, ["issue", "view", str(finding["issue"]), "--json", "state,stateReason,labels"])
-        if isinstance(issue, dict) and issue.get("state") == "CLOSED":
-            finding["status"] = "closed"
-
-
-def pending_remote_branches(ctx: Context, ledger: dict) -> list:
-    prefix = ctx.config["branchPrefix"]
-    proc = ctx.git("ls-remote", "--heads", "origin", f"{prefix}*", check=False)
-    if proc.returncode != 0:
-        return []
-    known = {item.get("branch") for item in ledger["items"] if item.get("branch")}
-    pending = []
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if len(parts) != 2 or not parts[1].startswith("refs/heads/"):
-            continue
-        sha, name = parts[0], parts[1][len("refs/heads/"):]
-        if not name.startswith(prefix) or name in known or ctx.is_ancestor(sha):
-            continue
-        pending.append(f"branch:{name}")
-    return sorted(pending)
-
-
-# ---------------------------------------------------------------- Run mode
+# ---------------------------------------------------------------- Scan range
 
 
 def changed_files(ctx: Context, since: str) -> list:
@@ -1023,30 +736,6 @@ def changed_files(ctx: Context, since: str) -> list:
             continue
         files.append(path)
     return sorted(set(files))
-
-
-def restricted_paths(ctx: Context, paths: list) -> list:
-    """Match path/glob rules. The agent also checks prose restrictions and proposed destinations."""
-    return [name for name in paths if is_excluded(name, ctx.config["restricted"])]
-
-
-def hold_restricted(ctx: Context, item: dict) -> None:
-    if item["status"] != "open":
-        return
-    paths = restricted_paths(ctx, [strip_line(loc) for loc in item["locations"]])
-    if paths:
-        item.update(status="needs-decision", reason=f"restricted path: {paths[0]}", updatedRun=ctx.run_id)
-
-
-def eligible_backlog(ctx: Context, ledger: dict) -> list:
-    """A run with no verification commands may inventory only."""
-    if not ctx.config["gates"]:
-        return []
-    limit = ctx.caps["maxAttempts"]
-    return [i for i in ledger["items"]
-            if i.get("status") == "open" and i.get("priority") in ("high", "medium")
-            and (i.get("attempts") or 0) < limit
-            and not restricted_paths(ctx, [strip_line(loc) for loc in i["locations"]])]
 
 
 def backlog_counts(ledger: dict) -> dict:
@@ -1087,50 +776,16 @@ def full_scan_reasons(ctx: Context, ledger: dict, changed: int | None) -> list:
     return reasons
 
 
-def decide_mode(pending: list, declined_streak: int, full_reasons: list, changed: int,
-                backlog: int, caps: dict) -> tuple:
-    """Decide the run mode and its reasons from the first rule below that matches.
-
-    1. blocked: an unmerged nightly PR exists. Since the ledger rides in the PR, stacking more would
-       implement the same items twice and lengthen the review queue (stacking PRs is rejected)
-    2. suspended: `maxDeclinedStreak` declines in a row. Proposals that keep getting declined are
-       the biggest waste, so stop until a human reviews the config and runs `resume`
-    3. full: first full scan, last one `fullIntervalDays` or more ago, last scan commit not in
-       history, or changed files exceed `incrementalMaxFiles`
-    4. drain: backlog to implement is at least the per-run cap `itemsPerRun` (work it off unscanned)
-    5. incremental: there are changed files
-    6. drain: there is backlog
-    7. noop
-
-    Most of the cost is the full inventory; there is no reason to scan everything every night while
-    backlog remains. Left to agent judgment it would not reproduce across runs, so decide it here.
-    """
-    if pending:
-        return "blocked", [f"unmerged nightly PRs exist: {', '.join(map(str, pending))}"]
-    if declined_streak >= caps["maxDeclinedStreak"]:
-        return "suspended", [f"nightly PRs were declined {declined_streak} times in a row (run resume to continue)"]
-    if full_reasons:
-        return "full", list(full_reasons)
-    if backlog >= caps["itemsPerRun"]:
-        return "drain", [f"a backlog of {backlog} items is at least the per-run cap of {caps['itemsPerRun']} items"]
-    if changed > 0:
-        return "incremental", [f"since the last scan, {changed} files have changed"]
-    if backlog > 0:
-        return "drain", [f"there are {backlog} backlog items"]
-    return "noop", ["no backlog and no changes"]
-
-
 # ---------------------------------------------------------------- Commands
 
 
-def manual_base_sha(ctx: Context, base_branch: str, current: str) -> str:
-    """Check the starting point of a manual run and return the SHA at the tip of the base branch.
+def work_base_sha(ctx: Context, base_branch: str, current: str) -> str:
+    """Check the starting point of a run and return the SHA at the tip of the base branch.
 
-    Manual work happens on a work branch (in a worktree), so being on the base branch is not
-    required. Instead, the work branch must be cut from the latest base and its ledger must still
-    match the base. Reconcile step R1 treats `pr-open` items in this ledger as having reached the
-    base and marks them `done`, so if the work branch already set items to `pr-open`, unmerged
-    items would be mistaken for adopted ones.
+    The work branch must be cut from the latest base and its ledger must still match the base.
+    Reconcile step R1 treats `pr-open` items in this ledger as having reached the base and marks
+    them `done`, so if the work branch already set items to `pr-open`, unmerged items would be
+    mistaken for adopted ones.
     """
     proc = ctx.git("rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}^{{commit}}",
                    check=False)
@@ -1141,33 +796,49 @@ def manual_base_sha(ctx: Context, base_branch: str, current: str) -> str:
         raise EnvError(f"the work branch {current} is not cut from the latest {base_branch} commit")
     if ctx.git("diff", "--quiet", base_sha, "HEAD", "--", ctx.rel("ledger.json"),
                check=False).returncode != 0:
-        raise EnvError("the work branch's ledger differs from the base branch "
-                       "(run preflight --manual at the start of the work)")
+        raise EnvError("the work branch's ledger differs from the base branch (run preflight at the "
+                       "start of the work; to reopen a run whose state was lost, use preflight --continue)")
     return base_sha
 
 
 def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
+    """Start a run: reconcile, report what a scan should cover, and open the run state.
+
+    `scan.fullDue` and `scan.reasons` are advice. The person decides the range; the default for a
+    run is a full scan.
+
+    `--continue` reopens a run on a work branch whose ledger already changed, for when the run state
+    was lost (another machine, a fresh clone, a removed Git directory). It skips reconciliation:
+    the `pr-open` rows on this branch are this run's own and have not reached the base. Without it
+    such a run could be neither recorded nor restarted. Uncommitted changes are allowed, since they
+    are the work in progress.
+    """
     config = ctx.config  # loading it also sets _config_raw
     errors = validate_config(ctx._config_raw, config) + validate_ledger(ctx.ledger)
     if errors:
         raise EnvError("validation failed: " + "; ".join(errors))
-    base_branch = ctx.config["baseBranch"]
+    base_branch = config["baseBranch"]
     current = ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    if not args.manual and current != base_branch:
-        raise EnvError(f"not on the base branch {base_branch} (currently {current})")
-    if ctx.git("status", "--porcelain").stdout.strip():
-        raise EnvError("the working tree has uncommitted changes")
-    if args.manual:
-        base_sha = manual_base_sha(ctx, base_branch, current)
+    resumed = bool(args.resume)
+    if resumed:
+        if current == base_branch:
+            raise UsageError("--continue reopens a run on a work branch, not on the base branch")
+        proc = ctx.git("merge-base", "HEAD", f"refs/heads/{base_branch}", check=False)
+        base_sha = proc.stdout.strip()
+        if proc.returncode != 0 or not base_sha:
+            raise EnvError(f"the work branch {current} shares no history with {base_branch}")
     else:
-        base_sha = ctx.git("rev-parse", "HEAD").stdout.strip()
+        if ctx.git("status", "--porcelain").stdout.strip():
+            raise EnvError("the working tree has uncommitted changes")
+        base_sha = work_base_sha(ctx, base_branch, current)
     # A second run can start on the same day, even at the same pinned time in tests.
     run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
     # preflight starts a new run, so it does not carry over an old run state's runId
-    ctx._state = {"startedAt": iso(ctx.now), "runId": run_id}
+    ctx._state = ctx._fresh = {"startedAt": iso(ctx.now), "runId": run_id, "branch": current,
+                               "baseSha": base_sha}
 
     ledger = ctx.ledger
-    rec = reconcile(ctx, ledger, use_gh=not args.no_gh)
+    rec = {"done": [], "stale": [], "expired": []} if resumed else reconcile(ctx, ledger)
 
     since = ledger["scan"].get("lastScanCommit")
     changed_list: list = []
@@ -1177,57 +848,36 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         changed_list = changed_files(ctx, since)
         changed = len(changed_list)
     full_reasons = full_scan_reasons(ctx, ledger, changed)
-    if not args.manual:
-        for item in ledger["items"]:
-            hold_restricted(ctx, item)
-    eligible = len(eligible_backlog(ctx, ledger))
-    mode, reasons = decide_mode(rec["pendingPrs"], ledger["declinedStreak"], full_reasons,
-                                changed or 0, eligible, ctx.caps)
-    if rec["unreadablePrs"]:
-        raise EnvError(f"cannot reconcile closed nightly PRs {rec['unreadablePrs']}; "
-                       "retry after checking access and ledger validity")
     ledger_changed = ctx.save_ledger()
-    if mode == "noop" and ledger_changed:
-        mode, reasons = "checkpoint", ["persist reconciliation without scanning or implementing"]
     ctx.changed_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.changed_path.write_text("".join(f"{p}\n" for p in changed_list), encoding="utf-8")
 
-    # In a manual run the mode is for information only: a person decides whether to stop, and
-    # the branch is the one the person cut
-    branch = current if args.manual else f"{ctx.config['branchPrefix']}{run_id.replace('-', '')}"
     output = {
-        "mode": mode,
-        "reasons": reasons,
-        "manual": bool(args.manual),
-        "auditOnly": not config["gates"],
         "runId": run_id,
-        "branch": branch,
+        "branch": current,
         "base": {"branch": base_branch, "sha": base_sha},
         "backlog": backlog_counts(ledger),
         "scan": {
             "fullDue": bool(full_reasons),
+            "reasons": full_reasons,
             "since": since if changed is not None else None,
             "changedFiles": changed or 0,
             "changedFilesPath": str(ctx.changed_path),
         },
         "reconcile": rec,
-        "caps": dict(ctx.caps),
         "ledgerChanged": ledger_changed,
+        "continued": resumed,
     }
     state = {
         "root": str(ctx.root),
         "startedAt": iso(ctx.now),
         "runId": run_id,
-        "branch": output["branch"],
+        "branch": current,
         "baseBranch": base_branch,
         "baseSha": base_sha,
-        "mode": mode,
-        "manual": bool(args.manual),
-        "reasons": reasons,
         "scan": output["scan"],
         "reconcile": rec,
         "jscpd": {"before": None, "after": None},
-        "issuesSet": 0,
     }
     ctx.save_state(state)
     emit(output)
@@ -1345,13 +995,10 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
         "cloneKeys": matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
         "id": item_id, "title": args.title, "lens": args.lens, "priority": args.priority,
         "status": args.status, "locations": locations, "plan": args.plan, "impact": args.impact,
-        "createdRun": run_id, "updatedRun": run_id, "attempts": 0,
+        "createdRun": run_id, "updatedRun": run_id,
         "branch": None, "commit": None, "pr": None, "issue": None, "reason": args.reason,
         "sitesBefore": None, "sitesAfter": None,
     })
-    state = ctx.fresh_state()
-    if state and not state["manual"]:
-        hold_restricted(ctx, ledger["items"][-1])
     ctx.save_ledger()
     emit({"id": item_id})
     return 0
@@ -1422,7 +1069,7 @@ def set_kept(ctx: Context, args: argparse.Namespace) -> int:
     """
     record = kept_by_id(ctx, args.id)
     other = [args.priority, args.commit, args.branch, args.issue, args.sites_before, args.sites_after]
-    if any(value is not None for value in other) or args.attempt:
+    if any(value is not None for value in other):
         raise UsageError("a decision (K-) accepts only --status and --reason")
     if args.status not in KEPT_STATUSES:
         raise UsageError(f"the status of a decision must be one of {' / '.join(KEPT_STATUSES)} (--status is required)")
@@ -1473,11 +1120,24 @@ def sites_reduced(item: dict) -> int:
     return before - after if sites_error(before, after) is None else 0
 
 
-def note_issue_set(ctx: Context) -> None:
+def check_outside_pr(ctx: Context, args: argparse.Namespace) -> None:
+    """Refuse `--outside-pr` unless the merged commit can be tied to the base as of preflight.
+
+    Each condition has its own message. One shared message for all of them left the person guessing
+    which of the eight it was.
+    """
     state = ctx.fresh_state()
-    if state is not None:
-        state["issuesSet"] = int(state.get("issuesSet") or 0) + 1
-        ctx.save_state(state)
+    if not state:
+        raise UsageError("--outside-pr: run preflight on this work branch first")
+    if state["branch"] == ctx.config["baseBranch"]:
+        raise UsageError("--outside-pr: record it on a work branch, not on the base branch")
+    if args.outside_pr < 1 or args.status != "pr-open" or not ITEM_ID_RE.match(args.id):
+        raise UsageError("--outside-pr: use it as `set <D-ID> --status pr-open --outside-pr <PR number>`")
+    if not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.commit or ""):
+        raise UsageError("--outside-pr: --commit must be the SHA of the merged commit")
+    if not ctx.is_ancestor(args.commit, state["baseSha"]):
+        raise UsageError(f"--outside-pr: {args.commit} is not on the base branch as of preflight "
+                         "(update the base, cut a new work branch and run preflight again)")
 
 
 def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
@@ -1485,21 +1145,19 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     Decisions (K-) are passed to set_kept.
 
     A --status equal to the current one is not a transition; only the other fields are updated.
-    When going from pr-open back to open (the implementation was withdrawn), branch / commit / site
-    counts are cleared. If kept, reconciliation without gh would treat that branch as processed.
+    When going back to open from pr-open (the implementation was withdrawn) or from done (the
+    adoption did not hold), branch / commit / site counts / target are cleared, so that the totals
+    stop counting it.
 
-    declined is for when a human turned it down, and withdrawn is for when the agent withdrew it on
+    declined is for when a person turned it down, and withdrawn is for when the agent withdrew it on
     verification (both need --reason). Moving to withdrawn leaves the commit at the time of the
     decision as the starting point for expiry.
 
-    needs-decision can move directly to pr-open when, in a manual run, a human approved it in the
-    table and it was implemented. --reason must record the human's approval, and the move is refused
-    inside an unattended run (run state that is not manual). The runbook also forbids implementing an
-    item that awaits a human decision in an unattended run, but it is stopped here as well. There used
-    to be no such transition, and on 2026-12-05, in a TypeScript monorepo of about 73,000 lines, it
-    was refused. A two-step route through open is rejected. open is the state an unattended run may implement automatically, and the record of
-    the approval would exist only there. Moving to open without a reason would also erase the reason
-    it was awaiting a decision.
+    needs-decision can move directly to pr-open when a person approved it in the table and it was
+    implemented. --reason must record that approval. There used to be no such transition, and on
+    2026-12-05, in a TypeScript monorepo of about 73,000 lines, it was refused. A two-step route
+    through open is rejected: it would leave no record of the approval and erase the reason the item
+    was awaiting a decision.
 
     Moving to pr-open needs the site counts before and after consolidation
     (`--sites-before 3 --sites-after 1`). jscpd does not reflect the resolution of duplication such
@@ -1515,14 +1173,12 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     counts can also be added to an already adopted item later.
     """
     if args.outside_pr is not None:
-        state = ctx.fresh_state()
-        if (not state or not state["manual"] or state["branch"] == state["baseBranch"]
-                or state["branch"] != ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-                or args.outside_pr < 1 or args.status != "pr-open" or not ITEM_ID_RE.match(args.id)
-                or not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.commit or "")
-                or not ctx.is_ancestor(args.commit, state["baseSha"])):
-            raise UsageError("--outside-pr requires manual preflight on a work branch and a merged commit")
+        check_outside_pr(ctx, args)
         args.reason = f"outside PR #{args.outside_pr}"
+    if args.status == "pr-open" and args.branch is None:
+        # The branch that carries this ledger row to the base: the one being worked on. That holds
+        # for an outside PR too, where the code came from someone else's branch.
+        args.branch = ctx.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() or None
     if (args.target or args.review) and not ITEM_ID_RE.match(args.id):
         raise UsageError("--target and --review apply only to items")
     if KEPT_ID_RE.match(args.id):
@@ -1534,7 +1190,6 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         if args.issue is not None:
             finding["issue"] = args.issue
             finding["status"] = "issue"
-            note_issue_set(ctx)
         if args.status:
             finding["status"] = args.status
         ctx.save_ledger()
@@ -1569,25 +1224,26 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         outside_stale = current == "stale" and args.outside_pr is not None
         if not outside_stale and target not in TRANSITIONS.get(current, ()):
             raise UsageError(f"{args.id}: {current} to {target} is not an allowed transition")
-        if target == "pr-open":
-            state = ctx.fresh_state()
-            if state and not state["manual"] and not ctx.config["gates"]:
-                raise UsageError("unattended implementation requires configured gates")
         if target == "pr-open" and not (args.commit and args.branch):
-            raise UsageError("pr-open requires --commit and --branch")
+            raise UsageError("pr-open requires --commit (and --branch when HEAD is detached)")
         if target == "pr-open" and not item.get("target"):
             raise UsageError("pr-open requires --target (shared implementation)")
         if target == "pr-open" and not sites_given:
             raise UsageError("pr-open requires --sites-before and --sites-after (site counts before and after consolidation)")
         if target in ("needs-decision", "declined", "withdrawn") and not args.reason:
             raise UsageError(f"{target} requires --reason")
-        if current == "needs-decision" and target == "pr-open":
-            if not args.reason:
-                raise UsageError("going from needs-decision to pr-open requires --reason (the human's approval)")
-            state = ctx.fresh_state()
-            if state is not None and not state.get("manual"):
-                raise UsageError(f"{args.id}: an unattended run does not implement needs-decision items (they await a human decision)")
-        if current == "pr-open" and target == "open":
+        if current == "needs-decision" and target == "pr-open" and not args.reason:
+            raise UsageError("going from needs-decision to pr-open requires --reason (the human's approval)")
+        if current == "done" and target == "open":
+            if not args.reason or not args.reason.strip():
+                raise UsageError("reopening an adopted item requires --reason (why the adoption did not hold)")
+            if any(other.get("recurrenceOf") == args.id for other in ctx.ledger["items"]):
+                raise UsageError(f"{args.id} has a recurrence linked to it; work on that item instead")
+            item.setdefault("reopened", []).append({
+                "run": ctx.run_id, "reason": args.reason, "commit": item.get("commit"),
+                "sitesBefore": item.get("sitesBefore"), "sitesAfter": item.get("sitesAfter")})
+            item.pop("reviews", None)
+        if current in ("pr-open", "done") and target == "open":
             item["branch"] = None
             item["commit"] = None
             item["sitesBefore"] = None
@@ -1611,19 +1267,9 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         item["branch"] = args.branch
     if args.issue is not None:
         item["issue"] = args.issue
-        note_issue_set(ctx)
     if sites_given:
         item["sitesBefore"] = args.sites_before
         item["sitesAfter"] = args.sites_after
-    if args.attempt:
-        if current != "open" or target is not None:
-            raise UsageError("--attempt records one failed implementation of an open item")
-        item["attempts"] = int(item.get("attempts") or 0) + 1
-        limit = ctx.caps["maxAttempts"]
-        if item["attempts"] >= limit and item["status"] == "open":
-            item["status"] = "needs-decision"
-            if not args.reason:
-                item["reason"] = f"automatic implementation failed after {limit} attempts"
     item["updatedRun"] = ctx.run_id
     ctx.save_ledger()
     emit(item)
@@ -1652,47 +1298,6 @@ def pr_open_items(ctx: Context) -> list:
     return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"]
 
 
-def cmd_pick(ctx: Context, args: argparse.Namespace) -> int:
-    room = max(0, ctx.caps["itemsPerRun"] - len(pr_open_items(ctx)))
-    limit = room if args.limit is None else min(max(0, args.limit), room)
-    items = sorted(eligible_backlog(ctx, ctx.ledger),
-                   key=lambda i: (PRIORITY_RANK[i["priority"]], id_number(i["id"])))
-    emit(items[:limit])
-    return 0
-
-
-def require_state(ctx: Context) -> dict:
-    state = ctx.fresh_state()
-    if not state or not state.get("startedAt"):
-        raise EnvError(f"no run state (run preflight first): {ctx.state_path}")
-    return state
-
-
-def elapsed_minutes(ctx: Context, state: dict) -> float:
-    return round((ctx.now - parse_time(state["startedAt"])).total_seconds() / 60, 1)
-
-
-def cmd_budget(ctx: Context, args: argparse.Namespace) -> int:
-    """Decide whether a new item may be started, using countable proxies.
-
-    Neither the agent nor the script can read token consumption during a run, so stop on elapsed
-    minutes (`caps.minutes`) and the number of items put into this run's PR (`caps.itemsPerRun`).
-    If `stop` is true, do not start a new item (an item in progress may be finished).
-    """
-    state = require_state(ctx)
-    caps = ctx.caps
-    elapsed = elapsed_minutes(ctx, state)
-    implemented = len(pr_open_items(ctx))
-    reasons = []
-    if elapsed >= caps["minutes"]:
-        reasons.append(f"elapsed {elapsed} min reached the cap of {caps['minutes']} min")
-    if implemented >= caps["itemsPerRun"]:
-        reasons.append(f"the {implemented} implemented items have reached the cap of {caps['itemsPerRun']} items")
-    emit({"elapsedMin": elapsed, "implemented": implemented, "stop": bool(reasons),
-          "reasons": reasons, "caps": {"minutes": caps["minutes"], "itemsPerRun": caps["itemsPerRun"]}})
-    return 0
-
-
 def _report_name(ctx: Context, name: str) -> str:
     path = Path(name)
     if path.is_absolute():
@@ -1716,9 +1321,11 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     The config (jscpd.json) and version are pinned in the repository so counts compare across nights.
     The run goes on even if measurement fails, so a failure returns null and error with exit code 0.
 
-    Only exact detector pairs linked to a live decision suppress a seed. Legacy records
-    without evidence remain visible for review, and adoption never masks a recurrence.
-    This changes the undecided series. Compare only rows with the same matching version.
+    A pair is tied to a record when the record was made (clone_key, matched_clones), and only a live
+    decision suppresses it: an open or held item, a rejection, a withdrawal or an active decision not
+    to consolidate. Records without evidence stay visible for review, and an adoption never masks a
+    copy that came back. The rule is named in `cloneMatching` of each run row; compare the undecided
+    series only between rows with the same rule.
 
     `seeds` lists the undecided pairs in descending token count, up to SEED_LIMIT, and is passed to
     lens 1 of the scan. Passing handled pairs would make it decide on already-decided candidates
@@ -1774,7 +1381,7 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
             for dup in duplicates:
                 pair = clone_pair(ctx, dup)
                 ends = sorted([f"{pair[1]}:{pair[2]}", f"{pair[3]}:{pair[4]}"])
-                key = clone_key(ends, dup.get("fragment"))
+                key = clone_key([pair[1], pair[3]], dup.get("fragment"))
                 if key:
                     evidence.append([*ends, key])
                 if key not in judged:
@@ -1798,15 +1405,29 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
-def clone_key(ends: list, fragment: str | None) -> str | None:
-    """Bind a decision to both start positions and the actual fragment. Drift merits review."""
+def clone_key(paths: list, fragment: str | None) -> str | None:
+    """Identify a detector pair by its two files and the duplicated text, not by line numbers.
+
+    The first version of this key also contained both start lines. On 2026-12-28, with jscpd 5.4.3,
+    adding one import line at the top of a file made every decision about that file stop matching
+    while the duplicated code was untouched, and each refactoring did the same to the decisions next
+    to it. The undecided count then rose with ordinary edits and no longer showed decisions building
+    up. The start lines were there so that a returning copy would not be hidden, but that is already
+    ensured by leaving adopted items out of the judged set (JUDGED_ITEM_STATUSES). A different
+    fragment between the same two files has a different key, so it still surfaces. Matching by the
+    file pair alone is rejected for that reason: it hid new copies between already judged files.
+    Only a digest is stored; source text never goes into the ledger.
+    """
     if not isinstance(fragment, str) or not fragment.strip():
         return None
-    return hashlib.sha256(json.dumps([sorted(ends), fragment]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([sorted(paths), fragment]).encode()).hexdigest()
 
 
 def matched_clones(ctx: Context, locations: list) -> list:
-    # Never save source text to the ledger. Missing evidence means no automatic suppression.
+    """Keys of the pairs from this run's `measure --label before` whose two ends are both among the
+    record's locations (path and start line as the seed printed them). The start lines pick which
+    pair between two files the record is about; they are not part of the key. No evidence means no
+    automatic suppression."""
     evidence = (ctx.fresh_state() or {}).get("cloneEvidence", [])
     known = {loc.removeprefix("./") for loc in locations}
     return sorted({key for a, b, key in evidence if a in known and b in known})
@@ -1837,33 +1458,19 @@ def clone_seeds(ctx: Context, pairs: list, since: str | None) -> list:
     return [r[5] for r in rows[:SEED_LIMIT]]
 
 
-def cmd_issue_candidates(ctx: Context, args: argparse.Namespace) -> int:
-    if ctx.config["issues"]["mode"] == "off" or not ctx.config["gates"]:
-        emit([])
-        return 0
-    state = ctx.fresh_state()
-    already = int(state.get("issuesSet") or 0) if state else 0
-    room = max(0, ctx.caps["issuesPerRun"] - already)
-    candidates = []
-    for item in ctx.ledger["items"]:
-        if item.get("status") == "needs-decision" and not item.get("issue"):
-            candidates.append({"kind": "item", **item})
-    for finding in ctx.ledger["findings"]:
-        if finding.get("status") == "open" and not finding.get("issue"):
-            candidates.append({"kind": "finding", **finding})
-    emit(candidates[:room])
-    return 0
-
-
 # ---------------------------------------------------------------- render
 
 
 def render_issue(ctx: Context, record_id: str) -> str:
-    approve = ctx.config["issues"]["approveLabel"]
+    """The body of an issue that hands one record to a person (or to whatever the person schedules).
+
+    The script does not create issues and does not read them back. The verdict returns to the ledger
+    when someone records it on a work branch, which keeps the approval ahead of the change.
+    """
     if FINDING_ID_RE.match(record_id):
         finding = finding_by_id(ctx, record_id)
         return "\n".join([
-            "A non-duplication finding from the nightly dedupe scan. It has not been handled automatically.",
+            "A finding other than duplication, noted during a dedupe inventory. It has not been handled.",
             "",
             "## Location",
             f"- `{finding.get('location')}`",
@@ -1872,7 +1479,8 @@ def render_issue(ctx: Context, record_id: str) -> str:
             str(finding.get("note") or ""),
             "",
             "## How to close",
-            "Close this once it is handled or judged unnecessary. The next run closes the ledger record too.",
+            "Close this once it is handled or judged unnecessary, and record it in the ledger with",
+            f"`ledger.py set {record_id} --status closed`.",
             "",
             f"<!-- dedupe-ledger: {record_id} -->",
             "",
@@ -1880,8 +1488,8 @@ def render_issue(ctx: Context, record_id: str) -> str:
     item = item_by_id(ctx, record_id)
     locations = [f"- `{loc}`" for loc in item.get("locations") or []]
     return "\n".join([
-        f"A duplication found by the nightly dedupe run that was not implemented automatically ({record_id}, "
-        f"priority {item.get('priority')}, lens {item.get('lens')}).",
+        f"A duplication recorded by a dedupe inventory ({record_id}, "
+        f"priority {item.get('priority')}, lens {item.get('lens')}, status {item.get('status')}).",
         "",
         "## Duplication",
         str(item.get("title") or ""),
@@ -1895,15 +1503,17 @@ def render_issue(ctx: Context, record_id: str) -> str:
         "## Impact",
         str(item.get("impact") or ""),
         "",
-        "## Why it was not implemented automatically",
+        "## Why it awaits a decision",
         str(item.get("reason") or ""),
         "",
-        "## How to give a verdict",
-        "How this issue is closed goes straight back into the ledger, and the next run follows it.",
+        "## How to record the verdict",
+        "Record the outcome on a work branch, after `ledger.py preflight`:",
         "",
-        "- **Close as not planned** → declined. This duplication will not be proposed again",
-        f"- **`{approve}` label added** → allow one recheck under current restrictions and gates",
-        "- **Close as completed** → the ledger records it as done",
+        f"- Not wanted: `ledger.py set {record_id} --status declined --reason \"<why>\"`."
+        " It will not be proposed again",
+        f"- Implemented: `ledger.py set {record_id} --status pr-open --commit <SHA> --branch <branch>"
+        " --target \"path#symbol\" --sites-before <N> --sites-after <M>`"
+        " (add `--reason \"approved: <what was decided>\"` for an item that was awaiting a decision)",
         "",
         f"<!-- dedupe-ledger: {record_id} -->",
         "",
@@ -1933,97 +1543,51 @@ def render_trend(ctx: Context, last: int) -> str:
 
     The scan column comes from `scan.mode` in runs.jsonl (run_scan_kind) and tells full-scan runs
     from partial ones. The declined total is human decisions only; the withdrawn total is the number
-    the agent dropped on verification. Sites reduced by consolidation is the sum of (sites before -
-    sites after) over adopted items, an effect metric that reflects the resolution of any lens.
-    It is counted when an item becomes done, so it does not appear on the row of the run that
-    implemented it (pr-open); it accumulates from the row after the next reconciliation confirms
-    the adoption. The heading says "adopted" so that a 0 on the implementing run is not read as no
-    effect (on 2026-12-05, in a TypeScript monorepo of about 73,000 lines, a row that implemented
+    the agent dropped on verification.
+
+    "Sites reduced, cumulative" is the sum of (sites before - sites after) over adopted items. It is
+    past work, not the duplication that remains: a copy that comes back does not lower it. So the
+    two columns next to it say how much of it has been looked at again. "Adoptions not reviewed" is
+    the number of adopted items with no follow-up observation (`set --review`); silence is shown as
+    unknown rather than left to read as success. "Recurrences" is the number of items recorded as a
+    returning copy of an earlier adoption (`add --recurrence-of`).
+    The total is counted when an item becomes done, so it does not appear on the row of the run that
+    implemented it (pr-open); it accumulates from the row after the next reconciliation confirms the
+    adoption (on 2026-12-05, in a TypeScript monorepo of about 73,000 lines, a row that implemented
     5 items showed 0). The figure for the implementing run is in `items.sitesReduced` of runs.jsonl.
-    Undecided clones is the number of jscpd pairs the ledger has not yet handled (cmd_measure).
+
+    Undecided clones is the number of jscpd pairs the ledger has not yet handled (cmd_measure). A
+    dagger marks a row counted under an earlier matching rule (`cloneMatching`), because that value
+    cannot be compared with the unmarked ones.
     """
     rows = read_runs(ctx)[-last:] if last > 0 else []
     columns = ["Date", "mode", "Scan", "Backlog high", "Backlog medium", "Adopted total",
-               "Sites reduced by consolidation (adopted)", "Declined total",
-               "Withdrawn total", "Clones", "Undecided clones", "Duplicated lines"]
+               "Sites reduced, cumulative (adopted)", "Adoptions not reviewed", "Recurrences",
+               "Declined total", "Withdrawn total", "Clones", "Undecided clones", "Duplicated lines"]
     lines = ["| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
+    marked = False
     for row in rows:
         backlog = row.get("backlog") or {}
         totals = row.get("totals") or {}
         jscpd = row.get("jscpd") or {}
         measured = jscpd.get("after") or jscpd.get("before") or {}
         scan = row.get("scan") or {}
+        undecided = _num(measured.get("undecided"))
+        if undecided != "-" and row.get("cloneMatching") != CLONE_MATCHING:
+            undecided += " †"
+            marked = True
         cells = [str(row.get("runId"))[:10], row.get("mode"), _num(scan.get("mode")), _num(backlog.get("high")), _num(backlog.get("medium")),
-                 _num(totals.get("done")), _num(totals.get("sitesReduced")), _num(totals.get("declined")),
+                 _num(totals.get("done")), _num(totals.get("sitesReduced")), _num(totals.get("unreviewed")),
+                 _num(totals.get("recurrences")), _num(totals.get("declined")),
                  _num(totals.get("withdrawn")),
-                 _num(measured.get("clones")), _num(measured.get("undecided")),
+                 _num(measured.get("clones")), undecided,
                  _num(measured.get("duplicatedLines"))]
         lines.append("| " + " | ".join(str(c) for c in cells) + " |")
     if not rows:
         lines.append("| (no records) |" + " |" * (len(columns) - 1))
+    if marked:
+        lines += ["", "† counted under an earlier matching rule; not comparable with the unmarked rows."]
     return "\n".join(lines) + "\n"
-
-
-def render_pr(ctx: Context) -> str:
-    state = ctx.fresh_state() or {}
-    run_id = ctx.run_id
-    ledger = ctx.ledger
-    out = ["## Implemented items", "", "| ID | Priority | Title | Locations | Sites | Commit |",
-           "| --- | --- | --- | --- | --- | --- |"]
-    implemented = pr_open_items(ctx)
-    for item in implemented:
-        locs = ", ".join(f"`{loc}`" for loc in item.get("locations") or [])
-        sites = (f"{item['sitesBefore']} → {item['sitesAfter']}"
-                 if sites_error(item.get("sitesBefore"), item.get("sitesAfter")) is None else "-")
-        out.append(f"| {item['id']} | {item.get('priority')} | {md_cell(item.get('title', ''))} | "
-                   f"{locs} | {sites} | {item.get('commit') or ''} |")
-    if not implemented:
-        out.append("| (none) | | | | | |")
-    added = [i for i in ledger["items"] if i.get("createdRun") == run_id]
-    out += ["", "## Items added in this run", ""]
-    if added:
-        out += ["| ID | Status | Priority | Title |", "| --- | --- | --- | --- |"]
-        out += [f"| {i['id']} | {i.get('status')} | {i.get('priority')} | {md_cell(i.get('title', ''))} |"
-                for i in added]
-    else:
-        out.append("None")
-    withdrawn = [i for i in ledger["items"] if i.get("status") == "withdrawn" and i.get("updatedRun") == run_id]
-    out += ["", "## Items withdrawn on verification", ""]
-    if withdrawn:
-        out += ["| ID | Priority | Title | Reason |", "| --- | --- | --- | --- |"]
-        out += [f"| {i['id']} | {i.get('priority')} | {md_cell(i.get('title', ''))} | {md_cell(i.get('reason', ''))} |"
-                for i in withdrawn]
-    else:
-        out.append("None")
-    kept_now = [k for k in ledger["kept"] if k.get("status") == "active" and k.get("decidedRun") == run_id]
-    out += ["", "## Decisions not to consolidate recorded in this run", ""]
-    if kept_now:
-        out += ["| ID | Title | Locations | Reason |", "| --- | --- | --- | --- |"]
-        out += [f"| {k['id']} | {md_cell(k.get('title', ''))} | "
-                f"{', '.join(f'`{loc}`' for loc in k.get('locations') or [])} | {md_cell(k.get('reason', ''))} |"
-                for k in kept_now]
-    else:
-        out.append("None")
-    rec = state.get("reconcile") or {}
-    if rec.get("done") or rec.get("declined") or rec.get("expired"):
-        out += ["", "## Outcomes of earlier runs", "",
-                f"- Adopted: {', '.join(rec.get('done') or []) or 'none'}",
-                f"- Declined: {', '.join(rec.get('declined') or []) or 'none'}",
-                f"- Expired decisions (the next scan revisits them): {', '.join(rec.get('expired') or []) or 'none'}"]
-    counts = backlog_counts(ledger)
-    out += ["", "## Backlog", "",
-            f"High {counts['high']} / Medium {counts['medium']} / Low {counts['low']} / "
-            f"Needs decision {counts['needsDecision']}"]
-    jscpd = state.get("jscpd") or {}
-    before, after = jscpd.get("before") or {}, jscpd.get("after") or {}
-    out += ["", "## Measurement (jscpd, secondary metric)", "",
-            "| | Clones | Undecided | Duplicated lines |", "| --- | --- | --- | --- |",
-            f"| before | {_num(before.get('clones'))} | {_num(before.get('undecided'))} | "
-            f"{_num(before.get('duplicatedLines'))} |",
-            f"| after | {_num(after.get('clones'))} | {_num(after.get('undecided'))} | "
-            f"{_num(after.get('duplicatedLines'))} |",
-            "", "## Trend (last 7 runs)", ""]
-    return "\n".join(out) + "\n" + render_trend(ctx, 7)
 
 
 def cmd_render(ctx: Context, args: argparse.Namespace) -> int:
@@ -2031,14 +1595,12 @@ def cmd_render(ctx: Context, args: argparse.Namespace) -> int:
         if not args.id:
             raise UsageError("render issue requires an ID")
         sys.stdout.write(render_issue(ctx, args.id))
-    elif args.what == "pr":
-        sys.stdout.write(render_pr(ctx))
     else:
         sys.stdout.write(render_trend(ctx, args.last))
     return 0
 
 
-# ---------------------------------------------------------------- record-run / resume / validate
+# ---------------------------------------------------------------- record-run / validate
 
 
 SCAN_KINDS = ("full", "incremental", "scoped", "none")
@@ -2049,13 +1611,11 @@ def run_scan_kind(state: dict, args: argparse.Namespace) -> str:
 
     Uses what `--scan-mode` or `set-scan` of the same run recorded. If both are present and they
     disagree, it is refused (the ledger's scan record and runs.jsonl would say different things). If
-    neither is present, an unattended run is determined by `mode` (full / incremental are that
-    scan; drain and noop do no scan). A manual run has `mode` manual and its range is unknown, so
-    `--scan-mode` is required. Manual runs used to be recorded as `null`, and on 2026-12-05, in a
-    TypeScript monorepo of about 73,000 lines, a full-scan run could not be told apart from a
+    neither is present it is refused too: the range used to be recorded as `null`, and on 2026-12-05,
+    in a TypeScript monorepo of about 73,000 lines, a full-scan run could not be told apart from a
     partial one in the trend table.
     `scoped` is a run limited to a directory or the like, and `set-scan` does not record it (neither
-    the whole nor a diff was looked at).
+    the whole nor a diff was looked at). `none` is a run that scanned nothing.
     """
     recorded = state.get("scanned")
     given = args.scan_mode
@@ -2063,54 +1623,8 @@ def run_scan_kind(state: dict, args: argparse.Namespace) -> str:
         raise UsageError(f"set-scan for this run recorded {recorded} (disagrees with --scan-mode {given})")
     if given or recorded:
         return given or recorded
-    if args.mode in ("full", "incremental"):
-        return args.mode
-    if args.mode == "manual":
-        raise UsageError("a manual run needs --scan-mode to give the scan range"
-                         f" ({' / '.join(SCAN_KINDS)}; not needed in a run that ran set-scan)")
-    return "none"
-
-
-def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
-    """Only a changed ledger warrants a PR. A log by itself would trigger needless reviews."""
-    state = ctx.fresh_state()
-    if not state or state["manual"] or state["mode"] not in ("checkpoint", "full", "incremental", "drain"):
-        raise EnvError("delivery requires an active unattended run")
-    if ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != state["branch"]:
-        raise EnvError("switch to this run's work branch first")
-    if ctx.git("status", "--porcelain").stdout.strip():
-        raise EnvError("commit the run before checking delivery")
-    rows = read_runs(ctx)
-    if not rows or rows[-1].get("runId") != state["runId"]:
-        raise EnvError("missing record for this run")
-    row = rows[-1]
-    errors = validate_ledger(ctx.ledger)
-    if errors:
-        raise EnvError("invalid ledger: " + "; ".join(errors))
-    if row["mode"] != state["mode"]:
-        raise EnvError("recorded mode differs from preflight")
-    if row["gates"] not in ("pass", "baseline-same", "unverified"):
-        raise EnvError("new gate failures remain; do not push")
-    paths = set(ctx.git("diff", "--name-only", "-z", "--no-renames", state["baseSha"], "HEAD").stdout.split("\0"))
-    paths.discard("")
-    ledger_path = ctx.rel("ledger.json")
-    code = paths - {ledger_path, ctx.rel("runs.jsonl")}
-    if restricted_paths(ctx, sorted(code)) or any(p.startswith(ctx.rel_dir + "/") for p in code):
-        raise EnvError("restricted or protected maintenance paths changed")
-    implemented = pr_open_items(ctx)
-    if bool(code) != bool(implemented):
-        raise EnvError("implementation and pr-open entries must travel together")
-    for item in implemented:
-        sha = item.get("commit") or ""
-        if (item.get("priority") not in ("high", "medium") or item.get("branch") != state["branch"]
-                or not re.fullmatch(r"[a-fA-F0-9]{7,64}", sha) or not ctx.is_ancestor(sha)
-                or ctx.is_ancestor(sha, state["baseSha"])):
-            raise EnvError(f"{item['id']} needs an eligible implementation commit on this run's branch")
-    if code and (not ctx.config["gates"] or row["gates"] == "unverified"
-                 or state["mode"] == "checkpoint" or ledger_path not in paths):
-        raise EnvError("implementation requires gates and its ledger entries")
-    emit({"publish": ledger_path in paths, "ledgerOnly": not code})
-    return 0
+    raise UsageError("record-run needs --scan-mode to give the scan range"
+                     f" ({' / '.join(SCAN_KINDS)}; not needed in a run that ran set-scan)")
 
 
 def outcomes(items: list, run_id: str) -> dict:
@@ -2132,13 +1646,19 @@ def outcomes(items: list, run_id: str) -> dict:
         "reviews": {status: sum(r["outcome"] == status and r.get("run") == run_id
                                 for i in done for r in i.get("reviews", []))
                     for status in ("maintained", "retired")},
+        # The latest observation of each adopted item; "unreviewed" is the part nobody looked at again
+        "latestReview": {status: sum(1 for i in done if (i.get("reviews") or [{}])[-1].get("outcome") == status)
+                         for status in ("maintained", "retired")},
+        "unreviewed": sum(1 for i in done if not i.get("reviews")),
     }
 
 
 def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
-    state = ctx.fresh_state() or {}
+    state = ctx.fresh_state()
     if not state:
-        raise EnvError("record-run requires a fresh preflight")
+        raise EnvError("record-run needs the run that preflight started on this branch (not started, "
+                       "already recorded, or on another branch; if the run state was lost, "
+                       "run preflight --continue)")
     scan_kind = run_scan_kind(state, args)
     if any(row.get("runId") == state["runId"] for row in read_runs(ctx)):
         raise UsageError("this run is already recorded; start a new run with preflight")
@@ -2146,24 +1666,16 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     run_id = ctx.run_id
     items = ledger["items"]
     kept = ledger["kept"]
-    base_sha = state.get("baseSha")
-    if not base_sha:
-        proc = ctx.git("rev-parse", "HEAD", check=False)
-        base_sha = proc.stdout.strip() or None
     scan_state = state.get("scan") or {}
     rec = state.get("reconcile") or {}
     jscpd = state.get("jscpd") or {}
-    # A manual run's elapsed time includes waiting for approval and is not comparable with
-    # unattended runs, so it is not recorded
-    manual = bool(state.get("manual")) or args.mode == "manual"
-    timed = bool(state.get("startedAt")) and not manual
+    done = [i for i in items if i.get("status") == "done"]
     row = {
         "runId": run_id,
         "mode": args.mode,
-        "baseSha": base_sha,
+        "baseSha": state.get("baseSha"),
         "outcomes": outcomes(items, run_id),
-        "cloneMatching": "fragment-starts-v1",
-        "durationMin": elapsed_minutes(ctx, state) if timed else None,
+        "cloneMatching": CLONE_MATCHING,
         "scan": {
             "mode": scan_kind,
             "changedFiles": scan_state.get("changedFiles", 0),
@@ -2180,24 +1692,28 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
             "kept": sum(1 for k in kept if k.get("status") == "active" and k.get("decidedRun") == run_id),
             "sitesReduced": sum(sites_reduced(i) for i in pr_open_items(ctx)),
         },
-        "reconcile": {"done": len(rec.get("done") or []), "declined": len(rec.get("declined") or []),
+        "reconcile": {"done": len(rec.get("done") or []), "stale": len(rec.get("stale") or []),
                       "expired": len(rec.get("expired") or [])},
         "backlog": backlog_counts(ledger),
-        # declined is human decisions only (closing the PR, closing the issue as not planned, a human
-        # declining in the table). An agent's withdrawal is counted separately as withdrawn
-        "totals": {"done": sum(1 for i in items if i.get("status") == "done"),
+        # declined is human decisions only. An agent's withdrawal is counted separately as withdrawn.
+        # sitesReduced is cumulative past work; unreviewed and recurrences say how far it was rechecked
+        "totals": {"done": len(done),
                    "declined": sum(1 for i in items if i.get("status") == "declined"),
                    "withdrawn": sum(1 for i in items if i.get("status") == "withdrawn"),
                    "kept": sum(1 for k in kept if k.get("status") == "active"),
-                   "sitesReduced": sum(sites_reduced(i) for i in items if i.get("status") == "done")},
+                   "sitesReduced": sum(sites_reduced(i) for i in done),
+                   "unreviewed": sum(1 for i in done if not i.get("reviews")),
+                   "recurrences": sum(1 for i in items if i.get("recurrenceOf"))},
         "jscpd": {"before": jscpd.get("before"), "after": jscpd.get("after")},
         "gates": args.gates,
-        "issuesCreated": args.issues_created,
         "branch": state.get("branch"),
         "notes": args.notes,
     }
     with ctx.runs_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    # The run is over: later commands must not be attributed to it or reuse its clone evidence
+    state["recorded"] = True
+    ctx.save_state(state)
     emit(row)
     return 0
 
@@ -2205,7 +1721,7 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
 def cmd_migrate(ctx: Context, args: argparse.Namespace) -> int:
     """Rewrite the ledger in the current schema and reassign the `--withdrawn` items from declined to withdrawn.
 
-    A command a human runs; unattended runs do not use it. The schema conversion happens on load
+    A command a person runs deliberately. The schema conversion happens on load
     too, so rewriting alone is not strictly needed, but it lets the migration go into one commit. The
     items to reassign are those that, in schema 1, could only be recorded as declined when the agent
     withdrew them. The ledger cannot tell which ones were human decisions, so the IDs are given
@@ -2236,26 +1752,6 @@ def cmd_migrate(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_resume(ctx: Context, args: argparse.Namespace) -> int:
-    # Suspended preflight changes are discarded. Replay the same PRs on a clean
-    # work branch so the reset and the consumed PR numbers land together.
-    base = ctx.config["baseBranch"]
-    current = ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    if current in (base, "HEAD") or ctx.git("status", "--porcelain").stdout.strip():
-        raise EnvError("resume needs a clean work branch from the latest base")
-    manual_base_sha(ctx, base, current)
-    errors = validate_config(ctx._config_raw, ctx.config) + validate_ledger(ctx.ledger)
-    if errors:
-        raise EnvError("; ".join(errors))
-    rec = reconcile(ctx, ctx.ledger)
-    if not rec["ghAvailable"] or rec["unreadablePrs"] or rec["pendingPrs"]:
-        raise EnvError("resume needs readable nightly PR history and no pending nightly PR")
-    ctx.ledger["declinedStreak"] = 0
-    ctx.save_ledger()
-    emit({"declinedStreak": 0, "reconcile": rec})
-    return 0
-
-
 def cmd_validate(ctx: Context, args: argparse.Namespace) -> int:
     config = ctx.config
     errors = validate_config(ctx._config_raw, config) + validate_ledger(ctx.ledger)
@@ -2275,10 +1771,13 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--now", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("preflight", parents=[common], help="reconcile and decide the run mode")
-    p.add_argument("--no-gh", action="store_true")
-    p.add_argument("--manual", action="store_true",
-                   help="manual run: run at the start of the work, on a work branch cut from the latest base")
+    p = sub.add_parser("preflight", parents=[common],
+                       help="start a run on a work branch cut from the latest base: reconcile and report the scan range")
+    # Accepted and ignored: every run is manual now, and nothing contacts a hosting service
+    p.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-gh", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--continue", dest="resume", action="store_true",
+                   help="reopen a run on this work branch after its run state was lost (no reconciliation)")
     p.set_defaults(func=cmd_preflight)
 
     p = sub.add_parser("list", parents=[common], help="list items and decisions not to consolidate")
@@ -2321,7 +1820,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--commit")
     p.add_argument("--branch")
     p.add_argument("--issue", type=int)
-    p.add_argument("--attempt", action="store_true")
     p.add_argument("--outside-pr", type=int, help="record an already merged outside PR")
     p.add_argument("--target", help="shared implementation, e.g. src/prices.py#total")
     p.add_argument("--review", choices=("maintained", "retired"), help="outcome of a follow-up inspection")
@@ -2334,37 +1832,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--commit", required=True)
     p.set_defaults(func=cmd_set_scan)
 
-    p = sub.add_parser("pick", parents=[common], help="items to implement in this run")
-    p.add_argument("--limit", type=int)
-    p.set_defaults(func=cmd_pick)
-
-    p = sub.add_parser("budget", parents=[common], help="whether a cap has been reached")
-    p.set_defaults(func=cmd_budget)
-
     p = sub.add_parser("measure", parents=[common], help="measure with jscpd")
     p.add_argument("--label", choices=("before", "after"), required=True)
     p.add_argument("--changed-since")
     p.set_defaults(func=cmd_measure)
 
-    p = sub.add_parser("issue-candidates", parents=[common], help="items and findings that should become issues")
-    p.set_defaults(func=cmd_issue_candidates)
-
-    p = sub.add_parser("render", parents=[common], help="issue / PR body or trend table")
-    p.add_argument("what", choices=("issue", "pr", "trend"))
+    p = sub.add_parser("render", parents=[common], help="issue body or trend table")
+    p.add_argument("what", choices=("issue", "trend"))
     p.add_argument("id", nargs="?")
     p.add_argument("--last", type=int, default=7)
     p.set_defaults(func=cmd_render)
 
-    sub.add_parser("delivery", parents=[common], help="check a committed nightly run before pushing").set_defaults(func=cmd_delivery)
-
     p = sub.add_parser("record-run", parents=[common], help="append one line to runs.jsonl")
-    p.add_argument("--mode", required=True)
+    p.add_argument("--mode", default="manual", help=argparse.SUPPRESS)
     p.add_argument("--gates", choices=("pass", "baseline-same", "fail", "unverified"), required=True)
     p.add_argument("--agents", type=int, default=0)
     p.add_argument("--reverted", type=int, default=0)
-    p.add_argument("--issues-created", type=int, default=0)
     p.add_argument("--scan-mode", choices=SCAN_KINDS,
-                   help="the range of this run's scan (required for a manual run that did not run set-scan)")
+                   help="the range of this run's scan (required unless the run ran set-scan)")
     p.add_argument("--notes")
     p.set_defaults(func=cmd_record_run)
 
@@ -2372,9 +1857,6 @@ def build_parser() -> argparse.ArgumentParser:
                        help="rewrite the ledger in the current schema and reassign declined items to withdrawn (run by a human)")
     p.add_argument("--withdrawn", help="IDs of the declined items to reassign to withdrawn (comma-separated)")
     p.set_defaults(func=cmd_migrate)
-
-    p = sub.add_parser("resume", parents=[common], help="lift suspended")
-    p.set_defaults(func=cmd_resume)
 
     p = sub.add_parser("validate", parents=[common], help="validate config.json and ledger.json")
     p.set_defaults(func=cmd_validate)
