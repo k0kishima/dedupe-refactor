@@ -13,6 +13,26 @@ of candidate edits. See [the protocol](docs/evaluation.md) before making quality
 The tests need only Python and Git. They create temporary repositories and do not use the
 network. CI runs the same command on Python 3.9 and 3.12.
 
+With [uv](https://docs.astral.sh/uv/), the same tests run in four processes. On 2026-12-28, on a
+10-core Mac, this took 12 seconds instead of 35:
+
+```sh
+uv run pytest
+```
+
+Add `-n 0` to run them in one process, for example to use a debugger.
+
+## Check the code
+
+```sh
+uv run ruff check .
+uv run ty check
+```
+
+CI runs both. They cover the scripts and the tests, not `evaluation/`: the fixture contains flaws on
+purpose, and the probe stays independent. `ty` checks against Python 3.9, so it reports standard
+library APIs that are newer than the oldest supported version.
+
 ## Scripts
 
 - Use the standard library only, and keep the code working on Python 3.9. `dedupe_ledger.py` is

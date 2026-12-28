@@ -20,6 +20,7 @@ from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/dedupe-refactor/scripts/dedupe_ledger.py"
 spec = importlib.util.spec_from_file_location("dedupe_ledger", SCRIPT)
+assert spec and spec.loader
 dedupe_ledger = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = dedupe_ledger
 spec.loader.exec_module(dedupe_ledger)
@@ -926,7 +927,7 @@ class ManualRunTest(LedgerTestCase):
         self.assertEqual(row["mode"], "manual")
         self.assertEqual(row["scan"]["mode"], "scoped")
         self.assertEqual(row["branch"], "refactor/dedupe-b")
-        code, trend = self.cli("render", "trend")
+        _, trend = self.cli("render", "trend")
         self.assertIn("| 2026-12-05 | manual | scoped |", trend)
 
     def test_manual_run_implements_needs_decision_item_with_human_approval(self):
