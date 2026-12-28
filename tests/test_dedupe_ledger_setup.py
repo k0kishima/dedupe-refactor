@@ -17,11 +17,13 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/dedupe-refactor/scripts/l
 REAL_SKILL = SCRIPT.parent.parent
 REAL_TEMPLATES = REAL_SKILL / "templates"
 spec = importlib.util.spec_from_file_location("ledger_setup", SCRIPT)
+assert spec and spec.loader
 ledger_setup = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ledger_setup
 spec.loader.exec_module(ledger_setup)
 LEDGER_SCRIPT = SCRIPT.parent / "dedupe_ledger.py"
 ledger_spec = importlib.util.spec_from_file_location("dedupe_ledger_for_setup", LEDGER_SCRIPT)
+assert ledger_spec and ledger_spec.loader
 dedupe_ledger = importlib.util.module_from_spec(ledger_spec)
 sys.modules[ledger_spec.name] = dedupe_ledger
 ledger_spec.loader.exec_module(dedupe_ledger)
@@ -43,7 +45,8 @@ second half – end
 """
 GENERIC = ["ledger.py", "procedure.md", "README.md", "LICENSE"]
 SCHEMA_1_GENERIC = ["ledger.py", "procedure.md", "runbook.md"]
-FILES = GENERIC + [
+FILES = [
+    *GENERIC,
     "vendor.json",
     "config.json", "jscpd.json", "ledger.json", "runs.jsonl",
 ]

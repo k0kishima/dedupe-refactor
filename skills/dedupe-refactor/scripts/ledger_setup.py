@@ -69,10 +69,10 @@ import copy
 import datetime
 import hashlib
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 # Recorded in vendor.json so that a copy can be traced from the repository that holds it
 SOURCE_URL = "https://github.com/k0kishima/dedupe-refactor"
@@ -459,6 +459,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if sys.version_info < (3, 9):
+    if sys.version_info < (3, 9):  # noqa: UP036 - gives a clear message on an older Python
         raise SystemExit("python3 >= 3.9 is required")
     sys.exit(main())

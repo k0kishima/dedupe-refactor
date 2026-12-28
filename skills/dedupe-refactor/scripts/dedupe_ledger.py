@@ -88,14 +88,14 @@ import fnmatch
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
-from pathlib import Path
 from typing import Any
+import uuid
 
 # config.json and ledger.json each count their own schema. config.json is repository-specific and is
 # not overwritten after deployment, so a change to the ledger's shape does not raise the config schema
@@ -383,7 +383,7 @@ class Context:
                 if not Path(override).is_absolute() or Path(override).resolve().is_relative_to(self.root):
                     raise EnvError("DEDUPE_STATE_DIR must be an absolute path outside the working tree")
                 self._state_path = Path(override) / f"dedupe-run-{digest}.json"
-            elif proc.returncode == 0 and proc.stdout.strip():
+            elif proc is not None and proc.returncode == 0 and proc.stdout.strip():
                 self._state_path = (self.root / proc.stdout.strip()).resolve()
             else:
                 raise EnvError("cannot locate the checkout Git directory for run state")
@@ -533,7 +533,7 @@ def validate_ledger(ledger: dict) -> list:
     for key in ("nextId", "nextFindingId", "nextKeptId"):
         if not _is_int(ledger.get(key), 1):
             errors.append(f"ledger.{key} must be an integer >= 1")
-    scan = ledger.get("scan")
+    scan = ledger["scan"]
     for key in ("lastFullScanAt", "lastFullScanCommit", "lastScanCommit"):
         if scan.get(key) is not None and not isinstance(scan.get(key), str):
             errors.append(f"ledger.scan.{key} must be a string or null")
@@ -554,7 +554,7 @@ def validate_ledger(ledger: dict) -> list:
             errors.append(f"{where}.id {item_id} is duplicated")
         else:
             seen.add(item_id)
-            next_id = ledger.get("nextId")
+            next_id = ledger.get("nextId", 0)
             if _is_int(next_id, 1) and id_number(item_id) >= next_id:
                 errors.append(f"{where}.id {item_id} is not below nextId")
         if item.get("status") not in ITEM_STATUSES:
@@ -627,7 +627,7 @@ def validate_ledger(ledger: dict) -> list:
             errors.append(f"{where}.id {kept_id} is duplicated")
         else:
             seen.add(kept_id)
-            next_id = ledger.get("nextKeptId")
+            next_id = ledger.get("nextKeptId", 0)
             if _is_int(next_id, 1) and id_number(kept_id) >= next_id:
                 errors.append(f"{where}.id {kept_id} is not below nextKeptId")
         if record.get("status") not in KEPT_STATUSES:
@@ -911,8 +911,9 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         ctx._fresh = {"runId": run_id}
         rec = reconcile(ctx, ledger)
 
-    scan_head = pending["scanHead"] if resumed else ctx.git("rev-parse", "HEAD").stdout.strip()
-    since = pending.get("since") if resumed else ledger["scan"].get("lastScanCommit")
+    # From here on `pending` is set exactly when an interrupted run is being resumed without local state
+    scan_head = pending["scanHead"] if pending else ctx.git("rev-parse", "HEAD").stdout.strip()
+    since = pending.get("since") if pending else ledger["scan"].get("lastScanCommit")
     changed_list: list = []
     changed: int | None = None
     if since and ctx.git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode == 0 \
@@ -952,7 +953,7 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         "reconcile": rec,
         "jscpd": {"before": None, "after": None},
     }
-    if resumed:
+    if pending:
         state.update(scanned=pending.get("scanned"), startedAt=pending["startedAt"], recovered=True)
         state["scan"]["changedFiles"] = pending["changedFiles"]
     ctx.save_state(state)
@@ -1194,8 +1195,9 @@ def sites_error(before: Any, after: Any) -> str | None:
 
 def sites_reduced(item: dict) -> int:
     """Number of sites removed by consolidation (before - after). 0 for an item with no record or a malformed one."""
-    before, after = item.get("sitesBefore"), item.get("sitesAfter")
-    return before - after if sites_error(before, after) is None else 0
+    if sites_error(item.get("sitesBefore"), item.get("sitesAfter")) is not None:
+        return 0
+    return item["sitesBefore"] - item["sitesAfter"]
 
 
 def check_outside_pr(ctx: Context, args: argparse.Namespace) -> None:
@@ -1778,8 +1780,9 @@ def run_scan_kind(state: dict, args: argparse.Namespace) -> str:
     given = args.scan_mode
     if given and recorded and given != recorded:
         raise UsageError(f"set-scan for this run recorded {recorded} (disagrees with --scan-mode {given})")
-    if given or recorded:
-        return given or recorded
+    kind = given or recorded
+    if kind:
+        return kind
     raise UsageError("record-run needs --scan-mode to give the scan range"
                      f" ({' / '.join(SCAN_KINDS)}; not needed in a run that ran set-scan)")
 
