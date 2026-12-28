@@ -8,13 +8,15 @@ answers questions during the run. When in doubt, lean toward "Conditions for not
 
 - The criteria for duplication (detection, exclusions, priority) and the implementation rules
   follow `procedure.md` in the same directory. Where it conflicts with this document, this
-  document takes precedence on the following four points.
+  document takes precedence, including the retry rule in section 4.
   - Do not do the "present the table and stop to wait for approval" step of `procedure.md`.
     Treat "Scope of automatic implementation" below as approved and proceed
   - Do not follow "no push and no PR" in `procedure.md`. Push and create a draft PR under the
     conditions of "6. PR" below
   - Use the `branch` returned by `preflight` as the branch name (not the naming example in
     `procedure.md`)
+  - Use only the checks and reporting criteria of the manual ledger procedure. Do not run
+    manual preflight, wait for input or follow its branch, retry or wrap-up instructions.
   - Do not scan the whole repository every time. The scan scope is set by the `mode` returned
     by `preflight`
 - Follow the conventions in the repository's CLAUDE.md (or equivalent instructions for agents).
@@ -88,16 +90,12 @@ match the nightly prefix. Say so in the final report whatever the `mode` (do not
 
 In every mode, check candidates against the ledger before adding them.
 
-1. Read `list --format compact`. Do not add anything that matches an existing item. In
-   particular, do not re-propose `declined` (rejected by a human), `needs-decision` (awaiting a
-   human decision) or `done` (adopted) items, or `active` decisions not to consolidate (`K-`).
-   `expired` decisions expired because the locations changed substantially, so review them: if
-   the conclusion is the same, run `set <K-ID> --status active`; if it changed, add the item.
-2. Before adding, the main agent checks the three points of "Check before listing in the table"
-   in phase 1 of `procedure.md` (does consolidating sprout flag arguments or conditionals, do
-   lines or locations really go down, is there a note saying not to share it). Do not add a
-   candidate that fails. An unattended run implements high and medium items without a human
-   looking at a table, so this is the gate in place of the table.
+1. Read `list --format compact` and follow **Review history** in the manual ledger procedure,
+   including review of changed targets, verified recurrences and expired judgments. Do not
+   reopen human declines or implement pending decisions. Existing open work keeps its ID.
+2. Apply all checks under **Check before listing in the table** to every candidate before
+   adding it. Include the shared rule, drift scenario and evidence in the plan. Put uncertain
+   equivalence on hold. Report actual bugs separately. Skip coincidental similarities.
 3. Add only new items with `add --title ... --lens <1-5> --priority <high|medium|low>
    --locations "path:line,path:line" --plan ... --impact ...`.
 4. Of the candidates you did not add because of the exclusion criteria or the check in 2, keep
@@ -113,7 +111,8 @@ In every mode, check candidates against the ledger before adding them.
      public API changes
 6. Do not fix findings other than duplication (suspected bugs, design concerns); add them with
    `add-finding --title ... --location path:line --note ...`.
-7. After scanning (except `drain`), run `set-scan --mode <full|incremental> --commit <base.sha>`.
+7. If the scan is incomplete, report the gaps, skip `set-scan` and use `--scan-mode scoped`
+   in step 5.4. Otherwise after scanning (except `drain`), run `set-scan --mode <full|incremental> --commit <base.sha>`.
 
 ## 4. Implementation
 
@@ -123,28 +122,25 @@ consolidations do not keep coming once the backlog has dried up).
 
 Proceed in the order returned by `pick`, one commit per item. For each item:
 
-1. Check `budget`. If `stop` is true, do not start a new item; go to 5.
+1. Check `budget`. If `stop` is true, start no new item and go to section 5.
 2. Re-read current `restricted` for every pick, including old items and issue approvals.
    Check source and destination paths and prose rules. Check behavior, dependencies, schemas and
    public APIs again. If disallowed or uncertain, set `needs-decision` with a reason and skip it.
    Before starting, confirm that the item's locations are still duplicated. If it is already
-   resolved or the locations are gone, run `set <ID> --status stale` and move on. If any of
-   the three points of "Check before listing in the table" in phase 1 of `procedure.md` fails
-   and there turn out to be no grounds for consolidation, run
-   `set <ID> --status withdrawn --reason "<the failed point and the grounds>"` and move on. Do
-   not use `declined`, since it was not a human's rejection (the cumulative declined count in the
-   trend table counts only human decisions).
+   resolved or the locations are gone, run `set <ID> --status stale` and move on. If the
+   phase 1 checks disprove the shared rule, use `set <ID> --status withdrawn --reason "..."`.
+   Reserve declines for human rejection. If evidence is missing or expectations would have
+   to change, use `needs-decision` with a reason. Preserve the difference in behavior.
 3. Fix it following the implementation rules of phase 2 of `procedure.md`. Do not change
    behavior. One attempt means one implementation followed by verification. Run the gates.
    On a new failure undo only this attempt, go to step 5 and do not retry it this run.
    This rule replaces the manual retry policy. A later run may try again below the cap.
-4. Once committed, run `set <ID> --status pr-open --commit <SHA> --branch <branch>
+4. Once committed, run `set <ID> --status pr-open --commit <SHA> --branch <branch> --target "path#symbol"
    --sites-before <locations before consolidation> --sites-after <locations after consolidation>`.
-   Count the locations as the number of places where the same knowledge was implemented, before
-   and after consolidation (3 reimplementations moved into one function are 3 and 1).
+   Count the shared implementation per phase 1, including an existing target on both sides.
 5. After a revert, run `set <ID> --attempt --reason "<failure>"` once. The script moves
    the item to `needs-decision` at `caps.maxAttempts`. Preserve the new state even when
-   every attempt failed. Never reset attempts yourself.
+   every attempt failed. Never reset attempts yourself. On success skip this step.
 
 Do not fix bugs found during implementation; add them with `add-finding`.
 
