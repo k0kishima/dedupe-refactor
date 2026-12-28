@@ -56,17 +56,17 @@ python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority
 
 ## For maintainers
 
-After merging an outside PR, update your local base branch, create a work branch from it, and run the
+After an outside or scheduled PR merges, update the base and cut a new work branch. Run the
 following there (`ledger.py` is short for `python3 .maintenance/dedupe/ledger.py`):
 
 ```sh
 ledger.py preflight
-ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --target "path#symbol" --sites-before <N> --sites-after <M>
+ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --target "path#symbol" --sites-before <N> --sites-after <M> --reason "<what was approved>"
 ledger.py record-run --gates pass --scan-mode none
 ```
 
-Use the merged SHA on base (squash commit if squashed). Verify counts, diff and checks.
-Replace `pass` with `unverified` if no checks ran. If missing, `add` the item before `set`
+Use the merged SHA on base. Verify counts, diff and checks. Held items require an approval reason.
+Use `unverified` for no checks, `baseline-same` for unchanged failures, `fail` for new ones. Add missing items first
 (use `--recurrence-of` for a verified recurrence). Commit `ledger.json` and `runs.jsonl` and
 merge the branch; the next `preflight` turns the item into `done`. If you turn down the idea itself, not
 just that PR, record it with `ledger.py set <ID> --status declined --reason "<why>"` instead.

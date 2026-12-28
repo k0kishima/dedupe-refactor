@@ -87,7 +87,8 @@ let whatever scheduled agent you already run do the work:
 1. Take an item you approve from the ledger and print an issue body for it:
    `python3 .maintenance/dedupe/ledger.py render issue <ID>`
 2. File the issue and mark it the way your scheduled agent expects (a label, an assignee)
-3. The agent implements the issue like any other and opens a PR
+3. The agent sends code and tests only, with the same evidence as an outside contributor.
+   Keep all ledger changes with the maintainer so the two parties cannot record it twice
 4. After merging, record it as in "Receiving outside contributions" below
 
 The difference from an unattended mode is the order: the decision is made before the change, by a
@@ -100,7 +101,8 @@ as in the `README.md` placed in `.maintenance/dedupe/`:
 
 - An outside PR contains code only. It does not change any file in `.maintenance/dedupe/`
 - The PR description states the item's ID (or that it is not in the ledger) and the number of
-  locations before and after consolidation
+  independent implementations before and after consolidation (including the shared definition),
+  the target file and symbol, why the sites must change together, and checks with results
 - Look for small, tested low-priority items with an existing helper and no external services.
   Check open PRs first. Suggest a new candidate if the list is empty. High and medium items are
   the likeliest to be in progress already. Low priority says nothing about difficulty
@@ -119,6 +121,8 @@ And the ledger is the record of what the maintainers decided, so the people who 
 2. If the item is not in the ledger, add it first with `ledger.py add`. Then run
    `python3 .maintenance/dedupe/ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --target "path#symbol" --sites-before N --sites-after M`.
    Supply the merged commit reachable on base, including the new SHA after squash.
+   For a held item include `--reason "<what the maintainer approved>"`. The PR number alone
+   cannot explain the decision. Verify that the change preserves behavior.
    `--branch` names the branch that carries this ledger row to the base and defaults to the
    work branch you are on; it is not the contributor's branch.
    Check the diff and counts yourself. A former source can have disappeared. This

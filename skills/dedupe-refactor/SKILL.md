@@ -177,8 +177,8 @@ Priority follows the cost of drift. Resolve ties by risk, then ease of verificat
 Include the missed-update scenario, dependency direction, relevant tests and any shared
 target in the table. Keep held decisions separate from selectable rows.
 
-Add a line after the table: whether high and medium may be implemented, or whether to narrow
-the scope.
+Ask which rows to implement. Include low-priority rows, especially a contributor's selected
+item. A blanket approval of high and medium leaves low and held items untouched.
 
 ---
 
@@ -187,6 +187,11 @@ the scope.
 Work only on approved items. **This step is intentionally serial.** Deduplication gathers
 several places into one extraction target, and parallelizing makes agents collide at that
 target.
+
+Check the repository's change restrictions, CI and test instructions first. Ordinary
+approval cannot waive protected areas or required review. If you cannot verify equivalent
+behavior, stop at inventory and report the missing checks. Resume implementation only after
+establishing a reproducible check. An unverified record supplies no evidence of success.
 
 1. **Create a branch** (`refactor/dedupe-<scope>` etc.). Do not work directly on the default
    branch
@@ -204,7 +209,7 @@ target.
    boundary failures and observable side effects after extraction. Keep tests with the item.
    If evidence is insufficient or a test expectation would have to change, stop that item
    and report the discrepancy. Never adjust expected behavior to make an extraction pass.
-4. **1 item = 1 commit.** Proceed in the table's # order (high → medium).
+4. **1 item = 1 commit.** Proceed in the table's # order (high → medium → low).
    **At most 8 items per run** (or as the user specifies). Do not implement the excess; report
    it and leave it for the next run
    - Before each commit, run tests in the scope of the strategy above. The pass condition is
@@ -262,8 +267,7 @@ follow "Running in a repository that has a ledger" below.
    `python3 .maintenance/dedupe/ledger.py list --format compact` and leave out of the table what is
    already settled: `declined`, `withdrawn`, pending work and `active` decisions (`K-`).
    Check `done` for genuine recurrence. Reference the old ID in the PR if it recurred.
-   `list` does not write. Do not run the commands that do (`preflight`, `add`, `add-finding`,
-   `keep`, `set`, `set-scan`, `record-run`, `migrate`)
+   Use only `list`. Other commands can change the ledger or run state.
 2. **Prefer `open` items with low priority**:
    `python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority low --format table`.
    Check the proposed plan and impact with `list --kind items --status open --format json`.
@@ -274,7 +278,8 @@ follow "Running in a repository that has a ledger" below.
    commit that no file there is included
 4. **Add the text for the PR description to the completion report**: the item's ID (or a note that
    it is not in the ledger), the number of locations before and after consolidation (e.g. 3 → 1),
-   and the test results. The maintainers record the change in the ledger from this after merging
+   the shared file and symbol, why the sites must change together, and checks with results.
+   Include the shared definition in the counts. Maintainers record the change after merging.
 
 The PR carries code only for two reasons. Every run rewrites the same sequence of IDs and the ends
 of the same arrays, so a ledger change in an outside PR would leave the contributor to resolve the
@@ -418,9 +423,11 @@ it is and how to contribute from outside, and `LICENSE`, the license of the copi
 
 ### Handing an item to a scheduled agent
 
-This skill does not schedule anything. To have approved items implemented while nobody is at the
-keyboard, keep the approval where a person gives it: `ledger.py render issue <ID>` prints an issue
-body for one item or finding; a person files it and marks it (a label, an assignee) for whatever
-scheduled agent the repository already runs. That agent implements the issue like any other, and
-whoever merges records the result as in step 5 (`--reason "approved: issue #<N>"` for an item
-that was awaiting a decision). The script neither creates issues nor reads them back.
+A person reviews the output of `ledger.py render issue <ID>`, specifies the exact approval,
+and files the issue for their scheduler. The assignee sends only code and tests and provides
+the same PR evidence as an outside contributor. Only a maintainer records the merged result.
+On a new branch from the updated base, run `ledger.py preflight`, then
+`ledger.py set <ID> --status pr-open --outside-pr <number> --commit <merged-SHA> --target "path#symbol" --sites-before <N> --sites-after <M> --reason "<decision>"`.
+Verify the diff and checks. Close with `ledger.py record-run --scan-mode none --gates <value>`
+and commit the two data files. For a finding, record its resolution with `set <F-ID> --status closed`
+instead. The script neither files nor reads issues.

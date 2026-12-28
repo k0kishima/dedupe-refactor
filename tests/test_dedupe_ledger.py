@@ -1321,17 +1321,21 @@ class TrendTest(LedgerTestCase):
         _, trend = self.cli("render", "trend")
         self.assertIn("| 2 | 3 | 1 | 1 | 0 | 0 |", trend)
 
-    def test_issue_body_tells_a_person_how_to_record_the_verdict(self):
+    def test_issue_body_leaves_the_ledger_to_maintainers(self):
         self.update_ledger(nextId=2, nextFindingId=2, items=[
             make_item("D-0001", status="needs-decision", reason="touches the public API")],
             findings=[make_finding("F-0001")])
 
         _, issue = self.cli("render", "issue", "D-0001")
         self.assertIn("touches the public API", issue)
-        self.assertIn("set D-0001 --status declined", issue)
+        self.assertIn("code and tests only", issue)
+        self.assertIn("target file and symbol", issue)
+        self.assertIn("after verifying the diff", issue)
+        self.assertNotIn("ledger.py", issue)
         self.assertNotIn("label", issue)
         _, finding = self.cli("render", "issue", "F-0001")
-        self.assertIn("set F-0001 --status closed", finding)
+        self.assertIn("Leave .maintenance/dedupe/ unchanged", finding)
+        self.assertNotIn("ledger.py", finding)
         with self.assertRaises(SystemExit):
             self.cli("render", "pr")
 
