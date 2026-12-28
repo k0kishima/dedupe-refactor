@@ -44,6 +44,8 @@ Every run is started by a person and stops for approval. There is no unattended 
    they are: an `open` item is no longer implemented by anything until someone approves it
 6. The old issue labels are ignored. Check other automation before changing them.
 7. Finish open runs before updating. A pre-checkpoint branch cannot recover a lost run ID.
+   Restore missing ledger or history files from Git before setup. Even a forced refresh
+   refuses a deployment missing either file.
    Verify the source commit and hashes in vendor.json even when VERSION has not changed.
 
 ## Where you approve
@@ -150,7 +152,7 @@ And the ledger is the record of what the maintainers decided, so the people who 
    `--branch` names the branch that carries this ledger row to the base and defaults to the
    work branch you are on; it is not the contributor's branch.
    Check the diff and counts yourself. A former source can have disappeared. This
-   operation accepts a stale item too. For a recurrence create a new item linked with
+   operation accepts a stale item too. A hold still requires a reason if the files vanished. For a recurrence create a new item linked with
    `add --recurrence-of <old-ID>`. Preserve the original adoption
 3. `python3 .maintenance/dedupe/ledger.py record-run --gates pass --scan-mode none`
    (use `pass` only for green checks, `baseline-same` for verified existing failures,

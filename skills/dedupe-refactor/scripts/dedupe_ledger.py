@@ -341,6 +341,8 @@ class Context:
             raise EnvError(f"cannot read ledger.json: {exc}") from exc
         if not isinstance(data, dict):
             raise EnvError("ledger.json top level is not an object")
+        if not all(key in data for key in ("schema", "nextId", "items")):
+            raise EnvError("incomplete ledger.json; restore the original ledger before continuing")
         self.ledger_schema_on_disk = data.get("schema")
         return normalize_ledger(data)
 
@@ -378,13 +380,13 @@ class Context:
             override = state_dir()
             proc = None if override else self.git("rev-parse", "--git-path", "dedupe-run.json", check=False)
             if override:
-                if not Path(override).is_absolute():
+                if not Path(override).is_absolute() or Path(override).resolve().is_relative_to(self.root):
                     raise EnvError("DEDUPE_STATE_DIR must be an absolute path outside the working tree")
                 self._state_path = Path(override) / f"dedupe-run-{digest}.json"
             elif proc.returncode == 0 and proc.stdout.strip():
                 self._state_path = (self.root / proc.stdout.strip()).resolve()
             else:
-                self._state_path = Path(tempfile.gettempdir()) / f"dedupe-run-{digest}.json"
+                raise EnvError("cannot locate the checkout Git directory for run state")
         return self._state_path
 
     @property
@@ -418,6 +420,9 @@ class Context:
             state = self.state
             fresh = None
             if state and state.get("runId") and state.get("baseSha") and not state.get("recorded"):
+                if "scanHead" not in state:
+                    raise EnvError("unfinished run from an older script; finish with that version or "
+                                   "use preflight --restart on a clean work branch")
                 current = self.branch()
                 if state.get("branch") == current and self.is_ancestor(state["baseSha"]):
                     fresh = state
@@ -686,6 +691,8 @@ def reconcile(ctx: Context, ledger: dict) -> dict:
             continue
         paths = [strip_line(loc) for loc in item.get("locations") or []]
         if paths and not any((ctx.root / p).exists() for p in paths):
+            if item["status"] == "needs-decision":
+                item["pendingDecision"] = item.get("reason") or "awaiting human judgment"
             item["status"] = "stale"
             item["reason"] = "all location files are gone"
             item["updatedRun"] = run_id
@@ -867,12 +874,13 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
     ledger = ctx.ledger
     pending = ledger.get("pendingRun")
     resumed = bool(args.resume)
-    state = ctx.fresh_state()
+    state = None if args.restart else ctx.fresh_state()
     if ctx.state and not ctx.state.get("recorded") and not args.restart:
         if not state or not resumed:
             raise EnvError("an unfinished run exists: use preflight --continue on its branch, "
                            "or --restart on a clean branch to discard local state")
     if resumed:
+        check_run_history(ctx)
         checkpoint = state or pending
         if not checkpoint or checkpoint["branch"] != current or checkpoint["baseBranch"] != base_branch:
             raise UsageError("no unfinished run for this branch and base")
@@ -1306,6 +1314,8 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         if current not in ("open", "stale", "needs-decision"):
             raise UsageError("outside adoption requires an open, stale or needs-decision item")
         item["pr"] = args.outside_pr
+        if item.get("pendingDecision") and not args.reason:
+            raise UsageError("a stale held item needs --reason with the human approval")
         if current != "needs-decision" and args.reason is None:
             args.reason = f"outside PR #{args.outside_pr}"
     if args.review:
@@ -1340,8 +1350,10 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
             raise UsageError("pr-open requires --sites-before and --sites-after (site counts before and after consolidation)")
         if target in ("needs-decision", "declined", "withdrawn") and not args.reason:
             raise UsageError(f"{target} requires --reason")
-        if current == "needs-decision" and target in ("pr-open", "open") and not args.reason:
+        if (current == "needs-decision" or item.get("pendingDecision")) and target in ("pr-open", "open") and not args.reason:
             raise UsageError("leaving needs-decision for implementation requires --reason (the human's approval)")
+        if target in ("pr-open", "open") and item.get("pendingDecision"):
+            item.pop("pendingDecision")
         if current == "done" and target == "open":
             if not args.reason or not args.reason.strip():
                 raise UsageError("reopening an adopted item requires --reason (why the adoption did not hold)")
@@ -1798,6 +1810,12 @@ def outcomes(items: list, run_id: str) -> dict:
     }
 
 
+def check_run_history(ctx: Context) -> None:
+    """Never resume against a missing or shortened log and lose the duplicate-run guard."""
+    if ctx.git("diff", "--quiet", "HEAD", "--", ctx.rel("runs.jsonl"), check=False).returncode:
+        raise EnvError("runs.jsonl differs from HEAD; check for a recorded run and restore history first")
+
+
 def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     state = ctx.fresh_state()
     if not state:
@@ -1807,10 +1825,14 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     scan_kind = run_scan_kind(state, args)
     if any(row.get("runId") == state["runId"] for row in read_runs(ctx)):
         raise UsageError("this run is already recorded; start a new run with preflight")
+    check_run_history(ctx)
     ledger = ctx.ledger
+    errors = validate_ledger(ledger)
+    if errors:
+        raise EnvError("validation failed: " + "; ".join(errors))
     run_id = ctx.run_id
     pending = ledger.get("pendingRun")
-    if pending and pending["runId"] != run_id:
+    if pending and any(pending[key] != state[key] for key in ("runId", "branch", "baseSha", "baseBranch")):
         raise EnvError("ledger checkpoint does not belong to this run")
     if not pending and ctx.git("diff", "--quiet", state["baseSha"], "--", ctx.rel("ledger.json"),
                                check=False).returncode:

@@ -845,6 +845,17 @@ class MigrateTest(LedgerTestCase):
 
 
 class OutsideTest(LedgerTestCase):
+    def test_disappearance_does_not_remove_approval_requirement(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="needs-decision", reason="public API")])
+        self.git("rm", "src/a.py")
+        self.commit_all("move to b")
+        self.preflight()
+        args = ("set", "D-0001", "--status", "pr-open", "--outside-pr", "9", "--commit", self.head(),
+                "--sites-before", "2", "--sites-after", "1", "--target", "src/b.py#rule")
+        self.assertEqual(self.cli(*args)[0], 2)
+        item = self.cli_json(*args, "--reason", "approved same API")
+        self.assertEqual(item["reason"], "approved same API")
+
     def test_record_adoption_after_source_files_disappear(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001", priority="low")])
         self.git("rm", "src/a.py")
@@ -1156,6 +1167,26 @@ class RunStateTest(LedgerTestCase):
         self.assertEqual(self.preflight("--continue")["runId"], first["runId"])
         row = self.cli_json("record-run", "--gates", "unverified", "--scan-mode", "scoped")
         self.assertEqual(row["items"]["kept"], 1)
+
+    def test_old_state_does_not_crash_or_silently_misattribute_edits(self):
+        self.start()
+        path = dedupe_ledger.Context(str(self.dir), NOW).state_path
+        data = json.loads(path.read_text())
+        del data["scanHead"]
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.cli("preflight", "--continue")[0], 1)
+        self.assertIn("older script", self.last_stderr)
+        self.assertNotEqual(self.preflight("--restart")["runId"], data["runId"])
+
+    def test_missing_recorded_history_blocks_recovery_and_recording(self):
+        path = self.dir / "runs.jsonl"
+        path.write_text('{"runId":"prior"}\n')
+        self.commit_all("earlier run")
+        self.start()
+        path.unlink()
+        self.assertEqual(self.cli("preflight", "--continue")[0], 1)
+        self.assertEqual(self.cli("record-run", "--scan-mode", "none", "--gates", "pass")[0], 1)
+        self.assertFalse(path.exists())
 
     def test_relative_state_override_is_refused(self):
         with mock.patch.object(dedupe_ledger, "state_dir", lambda: ".state"):

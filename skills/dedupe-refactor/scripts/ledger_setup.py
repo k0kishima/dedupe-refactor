@@ -429,6 +429,13 @@ def main(argv: list[str] | None = None) -> int:
     is_git = top is not None
     root = Path(top).resolve() if top else start
 
+    target = root / TARGET_REL
+    if (target / VENDOR_FILE).is_file():
+        # Re-running setup must never turn a deletion into a plausible empty history.
+        for name in ("ledger.json", "runs.jsonl"):
+            if not (target / name).is_file():
+                print(f"error: restore missing {name} before updating this deployment", file=sys.stderr)
+                return 1
     if a.update:
         if not is_git:
             print(f"error: {root} is not a Git repository", file=sys.stderr)

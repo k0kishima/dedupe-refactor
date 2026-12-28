@@ -132,6 +132,20 @@ class LedgerSetupTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.snapshot(), before)
 
+    def test_rerun_never_reinitializes_missing_history(self):
+        self.run_setup()
+        for name in ("ledger.json", "runs.jsonl"):
+            path = self.target / name
+            contents = path.read_bytes()
+            path.unlink()
+            before = self.snapshot()
+            for args in ([], ["--update", "--force"], ["--check-only"]):
+                rc, _, err = self.run_setup(*args)
+                self.assertEqual(rc, 1)
+                self.assertIn(name, err)
+                self.assertEqual(self.snapshot(), before)
+            path.write_bytes(contents)
+
     def test_repeated_update_changes_neither_content_nor_mtime(self) -> None:
         self.run_setup()
         before = self.snapshot()
