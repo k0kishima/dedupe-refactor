@@ -157,7 +157,9 @@ Unattended runs act on what is in the ledger, so what may write to it matters.
 identified by a matching Git tag. Development snapshots can precede their tag. Setup
 records the version and, when available, the checkout commit in the target's `vendor.json`.
 
-### Upgrading from 1.x
+The project is preparing its initial public release as version 0.1.0.
+
+### Updating earlier private deployments
 
 Refresh all copies together. New `pr-open` transitions require `--target` and a positive
 after count. Count an existing shared definition on both sides. Use one `record-run`
