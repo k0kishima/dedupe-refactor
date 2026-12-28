@@ -153,9 +153,17 @@ Unattended runs act on what is in the ledger, so what may write to it matters.
 
 ## Version and license
 
-The version is in `skills/dedupe-refactor/VERSION`, and each release has a matching Git tag such as
-`v1.0.0`. The file exists because an installation from a zip archive has no tags to read. The setup
-script records the version it copied in `.maintenance/dedupe/vendor.json` of the target repository.
+`skills/dedupe-refactor/VERSION` identifies the files even in an archive. A release is
+identified by a matching Git tag. Development snapshots can precede their tag. Setup
+records the version and, when available, the checkout commit in the target's `vendor.json`.
+
+### Upgrading from 1.x
+
+Refresh all copies together. New `pr-open` transitions require `--target` and a positive
+after count. Count an existing shared definition on both sides. Use one `record-run`
+per fresh preflight, treat run IDs as opaque, and allow the new `checkpoint` mode.
+Old schema 1 and 2 ledgers remain readable. Keep historical logs intact. The new
+undecided counts use different matching rules. See [upgrade steps and metrics](skills/dedupe-refactor/README.md).
 
 [MIT](LICENSE). The skill works by placing copies of its files in your repository, and MIT was
 chosen so that those copies do not restrict how you license the rest. To contribute, see
