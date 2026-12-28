@@ -67,7 +67,7 @@ The ledger cannot tell which ones were human decisions, so a human specifies the
 
 Stdout is JSON unless specified otherwise. Exit codes: 0 = success, 1 = environment or validation
 failure, 2 = usage error or disallowed state transition. Every command accepts `--now ISO` so that
-time-dependent decisions (full-scan due date, elapsed minutes, runId) can be pinned in tests.
+time-dependent decisions (full-scan due date and elapsed minutes) can be pinned in tests.
 
 External commands: git comes from PATH. gh can be replaced with the env var `DEDUPE_GH` (default
 `gh`), npx with `DEDUPE_NPX` (default `npx`). When gh is missing, fails, or `--no-gh` is given, it
@@ -88,6 +88,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -464,7 +465,7 @@ def validate_config(raw: Any, config: dict) -> list:
     else:
         for i, gate in enumerate(gates):
             if not (isinstance(gate, dict) and isinstance(gate.get("name"), str)
-                    and isinstance(gate.get("command"), str)):
+                    and isinstance(gate.get("command"), str) and gate["command"].strip()):
                 errors.append(f"config.gates[{i}] must have name and command (strings)")
     scan = config.get("scan")
     if not isinstance(scan, dict):
@@ -699,6 +700,7 @@ def reconcile(ctx: Context, ledger: dict, use_gh: bool = True) -> dict:
         "expired": [],
         "pendingPrs": [],
         "ignoredPrs": [],
+        "unreadablePrs": [],
         "ghAvailable": False,
     }
 
@@ -734,10 +736,14 @@ def reconcile(ctx: Context, ledger: dict, use_gh: bool = True) -> dict:
                 continue
             if state == "CLOSED":
                 pr_ledger = read_pr_ledger(ctx, number)
-                if pr_ledger is not None and merge_closed_pr(ledger, pr_ledger, number, head, run_id, result):
+                if pr_ledger is None or validate_ledger(pr_ledger):
+                    result["unreadablePrs"].append(number)
+                    continue  # Retry on the next run. A failed read says nothing about adoption.
+                if merge_closed_pr(ledger, pr_ledger, number, head, run_id, result):
                     ledger["declinedStreak"] += 1
-            if state in ("CLOSED", "MERGED"):
                 ledger["reconciledPrs"] = sorted(set(ledger["reconciledPrs"]) | {number})
+            # MERGED needs no bookkeeping. Recording each merged checkpoint would
+            # itself require another checkpoint forever.
         # R3
         reconcile_issues(ctx, ledger, run_id, result)
     else:
@@ -997,12 +1003,28 @@ def changed_files(ctx: Context, since: str) -> list:
     return sorted(set(files))
 
 
+def restricted_paths(ctx: Context, paths: list) -> list:
+    """Match path/glob rules. The agent also checks prose restrictions and proposed destinations."""
+    return [name for name in paths if is_excluded(name, ctx.config["restricted"])]
+
+
+def hold_restricted(ctx: Context, item: dict) -> None:
+    if item["status"] != "open":
+        return
+    paths = restricted_paths(ctx, [strip_line(loc) for loc in item["locations"]])
+    if paths:
+        item.update(status="needs-decision", reason=f"restricted path: {paths[0]}", updatedRun=ctx.run_id)
+
+
 def eligible_backlog(ctx: Context, ledger: dict) -> list:
-    """Backlog for automatic implementation: open, high or medium, attempts below the limit."""
+    """A run with no verification commands may inventory only."""
+    if not ctx.config["gates"]:
+        return []
     limit = ctx.caps["maxAttempts"]
     return [i for i in ledger["items"]
             if i.get("status") == "open" and i.get("priority") in ("high", "medium")
-            and (i.get("attempts") or 0) < limit]
+            and (i.get("attempts") or 0) < limit
+            and not restricted_paths(ctx, [strip_line(loc) for loc in i["locations"]])]
 
 
 def backlog_counts(ledger: dict) -> dict:
@@ -1117,7 +1139,8 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         base_sha = manual_base_sha(ctx, base_branch, current)
     else:
         base_sha = ctx.git("rev-parse", "HEAD").stdout.strip()
-    run_id = ctx.now.strftime("%Y-%m-%d")
+    # A second run can start on the same day, even at the same pinned time in tests.
+    run_id = f"{ctx.now.date()}-{uuid.uuid4().hex[:12]}"
     # preflight starts a new run, so it does not carry over an old run state's runId
     ctx._state = {"startedAt": iso(ctx.now), "runId": run_id}
 
@@ -1132,20 +1155,29 @@ def cmd_preflight(ctx: Context, args: argparse.Namespace) -> int:
         changed_list = changed_files(ctx, since)
         changed = len(changed_list)
     full_reasons = full_scan_reasons(ctx, ledger, changed)
+    if not args.manual:
+        for item in ledger["items"]:
+            hold_restricted(ctx, item)
     eligible = len(eligible_backlog(ctx, ledger))
     mode, reasons = decide_mode(rec["pendingPrs"], ledger["declinedStreak"], full_reasons,
                                 changed or 0, eligible, ctx.caps)
+    if rec["unreadablePrs"]:
+        raise EnvError(f"cannot reconcile closed nightly PRs {rec['unreadablePrs']}; "
+                       "retry after checking access and ledger validity")
     ledger_changed = ctx.save_ledger()
+    if mode == "noop" and ledger_changed:
+        mode, reasons = "checkpoint", ["persist reconciliation without scanning or implementing"]
     ctx.changed_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.changed_path.write_text("".join(f"{p}\n" for p in changed_list), encoding="utf-8")
 
     # In a manual run the mode is for information only: a person decides whether to stop, and
     # the branch is the one the person cut
-    branch = current if args.manual else f"{ctx.config['branchPrefix']}{ctx.now.strftime('%Y%m%d')}"
+    branch = current if args.manual else f"{ctx.config['branchPrefix']}{run_id.replace('-', '')}"
     output = {
         "mode": mode,
         "reasons": reasons,
         "manual": bool(args.manual),
+        "auditOnly": not config["gates"],
         "runId": run_id,
         "branch": branch,
         "base": {"branch": base_branch, "sha": base_sha},
@@ -1288,6 +1320,9 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
         "branch": None, "commit": None, "pr": None, "issue": None, "reason": args.reason,
         "sitesBefore": None, "sitesAfter": None,
     })
+    state = ctx.fresh_state()
+    if state and not state["manual"]:
+        hold_restricted(ctx, ledger["items"][-1])
     ctx.save_ledger()
     emit({"id": item_id})
     return 0
@@ -1475,6 +1510,10 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     if target is not None and target != current:
         if target not in TRANSITIONS.get(current, ()):
             raise UsageError(f"{args.id}: {current} to {target} is not an allowed transition")
+        if target == "pr-open":
+            state = ctx.fresh_state()
+            if state and not state["manual"] and not ctx.config["gates"]:
+                raise UsageError("unattended implementation requires configured gates")
         if target == "pr-open" and not (args.commit and args.branch):
             raise UsageError("pr-open requires --commit and --branch")
         if target == "pr-open" and not sites_given and sites_error(item.get("sitesBefore"),
@@ -1516,6 +1555,8 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         item["sitesBefore"] = args.sites_before
         item["sitesAfter"] = args.sites_after
     if args.attempt:
+        if current != "open" or target is not None:
+            raise UsageError("--attempt records one failed implementation of an open item")
         item["attempts"] = int(item.get("attempts") or 0) + 1
         limit = ctx.caps["maxAttempts"]
         if item["attempts"] >= limit and item["status"] == "open":
@@ -1560,7 +1601,7 @@ def cmd_pick(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def require_state(ctx: Context) -> dict:
-    state = ctx.state
+    state = ctx.fresh_state()
     if not state or not state.get("startedAt"):
         raise EnvError(f"no run state (run preflight first): {ctx.state_path}")
     return state
@@ -1856,7 +1897,7 @@ def render_trend(ctx: Context, last: int) -> str:
         jscpd = row.get("jscpd") or {}
         measured = jscpd.get("after") or jscpd.get("before") or {}
         scan = row.get("scan") or {}
-        cells = [row.get("runId"), row.get("mode"), _num(scan.get("mode")), _num(backlog.get("high")), _num(backlog.get("medium")),
+        cells = [str(row.get("runId"))[:10], row.get("mode"), _num(scan.get("mode")), _num(backlog.get("high")), _num(backlog.get("medium")),
                  _num(totals.get("done")), _num(totals.get("sitesReduced")), _num(totals.get("declined")),
                  _num(totals.get("withdrawn")),
                  _num(measured.get("clones")), _num(measured.get("undecided")),
@@ -1974,8 +2015,38 @@ def run_scan_kind(state: dict, args: argparse.Namespace) -> str:
     return "none"
 
 
+def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
+    """Only a changed ledger warrants a PR. A log by itself would trigger needless reviews."""
+    state = ctx.fresh_state()
+    if not state or state["manual"] or state["mode"] not in ("checkpoint", "full", "incremental", "drain"):
+        raise EnvError("delivery requires an active unattended run")
+    if ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != state["branch"]:
+        raise EnvError("switch to this run's work branch first")
+    if ctx.git("status", "--porcelain").stdout.strip():
+        raise EnvError("commit the run before checking delivery")
+    rows = read_runs(ctx)
+    if not rows or rows[-1].get("runId") != state["runId"]:
+        raise EnvError("missing record for this run")
+    row = rows[-1]
+    if row["gates"] not in ("pass", "baseline-same", "unverified"):
+        raise EnvError("new gate failures remain; do not push")
+    paths = set(ctx.git("diff", "--name-only", "-z", "--no-renames", state["baseSha"], "HEAD").stdout.split("\0"))
+    paths.discard("")
+    ledger_path = ctx.rel("ledger.json")
+    code = paths - {ledger_path, ctx.rel("runs.jsonl")}
+    if restricted_paths(ctx, sorted(code)) or any(p.startswith(ctx.rel_dir + "/") for p in code):
+        raise EnvError("restricted or protected maintenance paths changed")
+    if code and (not ctx.config["gates"] or row["gates"] == "unverified"
+                 or state["mode"] == "checkpoint" or not pr_open_items(ctx) or ledger_path not in paths):
+        raise EnvError("implementation requires gates and its ledger entries")
+    emit({"publish": ledger_path in paths, "ledgerOnly": not code})
+    return 0
+
+
 def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     state = ctx.fresh_state() or {}
+    if not state:
+        raise EnvError("record-run requires a fresh preflight")
     scan_kind = run_scan_kind(state, args)
     ledger = ctx.ledger
     run_id = ctx.run_id
@@ -2070,9 +2141,22 @@ def cmd_migrate(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def cmd_resume(ctx: Context, args: argparse.Namespace) -> int:
+    # Suspended preflight changes are discarded. Replay the same PRs on a clean
+    # work branch so the reset and the consumed PR numbers land together.
+    base = ctx.config["baseBranch"]
+    current = ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if current in (base, "HEAD") or ctx.git("status", "--porcelain").stdout.strip():
+        raise EnvError("resume needs a clean work branch from the latest base")
+    manual_base_sha(ctx, base, current)
+    errors = validate_config(ctx._config_raw, ctx.config) + validate_ledger(ctx.ledger)
+    if errors:
+        raise EnvError("; ".join(errors))
+    rec = reconcile(ctx, ctx.ledger)
+    if not rec["ghAvailable"] or rec["unreadablePrs"] or rec["pendingPrs"]:
+        raise EnvError("resume needs readable nightly PR history and no pending nightly PR")
     ctx.ledger["declinedStreak"] = 0
     ctx.save_ledger()
-    emit({"declinedStreak": 0})
+    emit({"declinedStreak": 0, "reconcile": rec})
     return 0
 
 
@@ -2171,9 +2255,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--last", type=int, default=7)
     p.set_defaults(func=cmd_render)
 
+    sub.add_parser("delivery", parents=[common], help="check a committed nightly run before pushing").set_defaults(func=cmd_delivery)
+
     p = sub.add_parser("record-run", parents=[common], help="append one line to runs.jsonl")
     p.add_argument("--mode", required=True)
-    p.add_argument("--gates", choices=("pass", "baseline-same", "fail"), required=True)
+    p.add_argument("--gates", choices=("pass", "baseline-same", "fail", "unverified"), required=True)
     p.add_argument("--agents", type=int, default=0)
     p.add_argument("--reverted", type=int, default=0)
     p.add_argument("--issues-created", type=int, default=0)

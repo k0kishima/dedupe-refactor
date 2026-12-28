@@ -41,7 +41,7 @@ state before `preflight`.
 | mode        | Meaning                                | What a human does next                                                                              |
 | ----------- | -------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `blocked`   | An unmerged nightly PR is open         | Review that PR and merge or close it                                                                |
-| `suspended` | Two nightly PRs in a row were declined | Check why they were declined, revise the config, then run `resume` on a working branch and merge it |
+| `suspended` | Two nightly PRs in a row were declined | Review declines, land any policy edits, then run `resume` on a fresh clean work branch with gh and merge its ledger change |
 | `noop`      | No backlog and nothing to scan         | Nothing                                                                                             |
 
 Stacking another run on top of an unmerged PR would implement the same items twice, because the
@@ -50,6 +50,11 @@ revises the config, sending more will not get them adopted. The ledger changes a
 because in these three modes no branch or PR is created to carry the update, and leaving them
 would stop the next night's `preflight` in the same checkout on uncommitted changes.
 Reconciliation is idempotent, so the next night recomputes the same result.
+
+For `checkpoint`, create `branch` from `base.sha` keeping the reconciliation changes.
+Skip scanning, implementation and issues. Run the configured checks once and continue at
+5.4 with `--gates pass` if green, `unverified` if none. Stop on failure. This saves adoption,
+declines, expiry and other changes that would otherwise be lost on a quiet night.
 
 For `drain` / `incremental` / `full`, go to 2. Note the `reconcile` results (adopted, declined,
 imported, reopened, vanished) for the final report.
@@ -60,7 +65,8 @@ match the nightly prefix. Say so in the final report whatever the `mode` (do not
 ## 2. Preparation
 
 1. Create a branch named `branch` from `base.sha`. Do not work on the base branch.
-2. Run every command in `gates` of `config.json` once and record, as the baseline, the
+2. If `auditOnly` is true, inventory only. Skip section 4 and issues and use `--gates unverified`.
+   Otherwise run every command in `gates` of `config.json` once and record, as the baseline, the
    pass/fail of each command and the list of failures. Do not re-investigate existing failures
    afterwards.
 3. Run `measure --label before`. For `incremental`, use
@@ -118,7 +124,10 @@ consolidations do not keep coming once the backlog has dried up).
 Proceed in the order returned by `pick`, one commit per item. For each item:
 
 1. Check `budget`. If `stop` is true, do not start a new item; go to 5.
-2. Before starting, confirm that the item's locations are still duplicated. If it is already
+2. Re-read current `restricted` for every pick, including old items and issue approvals.
+   Check source and destination paths and prose rules. Check behavior, dependencies, schemas and
+   public APIs again. If disallowed or uncertain, set `needs-decision` with a reason and skip it.
+   Before starting, confirm that the item's locations are still duplicated. If it is already
    resolved or the locations are gone, run `set <ID> --status stale` and move on. If any of
    the three points of "Check before listing in the table" in phase 1 of `procedure.md` fails
    and there turn out to be no grounds for consolidation, run
@@ -126,20 +135,24 @@ Proceed in the order returned by `pick`, one commit per item. For each item:
    not use `declined`, since it was not a human's rejection (the cumulative declined count in the
    trend table counts only human decisions).
 3. Fix it following the implementation rules of phase 2 of `procedure.md`. Do not change
-   behavior. Run the gates and introduce no new failures compared with the baseline. If two
-   attempts do not resolve it, revert the change.
+   behavior. One attempt means one implementation followed by verification. Run the gates.
+   On a new failure undo only this attempt, go to step 5 and do not retry it this run.
+   This rule replaces the manual retry policy. A later run may try again below the cap.
 4. Once committed, run `set <ID> --status pr-open --commit <SHA> --branch <branch>
    --sites-before <locations before consolidation> --sites-after <locations after consolidation>`.
    Count the locations as the number of places where the same knowledge was implemented, before
    and after consolidation (3 reimplementations moved into one function are 3 and 1).
-5. After a revert, run `set <ID> --attempt`. If the attempt count in the output has reached 2,
-   hand it to a human with `set <ID> --status needs-decision --reason "<gist of the failure>"`.
+5. After a revert, run `set <ID> --attempt --reason "<failure>"` once. The script moves
+   the item to `needs-decision` at `caps.maxAttempts`. Preserve the new state even when
+   every attempt failed. Never reset attempts yourself.
 
 Do not fix bugs found during implementation; add them with `add-finding`.
 
 ## 5. Wrap-up
 
-1. Run all gates once more and compare with the baseline.
+1. Run all gates once more and compare with the baseline. If any new failure remains,
+   stop before issues or publication, report the failures and preserve the branch locally.
+   Never relax a test to make a refactoring pass.
 2. `measure --label after` (if you passed `--changed-since` in 2, pass the same value).
 3. Issues: create issues only for what `issue-candidates` returns (none if it is empty). Use the
    output of `render issue <ID>` as the body verbatim and add the labels specified in `issues`
@@ -148,22 +161,22 @@ Do not fix bugs found during implementation; add them with `add-finding`.
    in the final report. Issues are the path for handing a human what could not be implemented
    automatically; the next `preflight` feeds how a human closed them (not planned / completed /
    approve label) back into the ledger.
-4. `record-run --mode <mode> --gates <pass|baseline-same|fail> --agents <number of scan agents>
+4. `record-run --mode <mode> --gates <pass|baseline-same|unverified> --agents <number of scan agents>
    --reverted <number of reverted items> --issues-created <number of issues created>
    --notes "<one line>"`. `--gates` is `pass` if everything passed, `baseline-same` if there are
-   failures but they match the baseline, and `fail` if new failures remain.
+   failures but they match the baseline, and `unverified` for an inventory without gates.
 5. Commit `.maintenance/dedupe/ledger.json` and `.maintenance/dedupe/runs.jsonl` in one commit
    (example subject: `chore(maintenance): update the dedupe ledger`).
 
 ## 6. PR
 
-Only when one of the following holds, push the branch and create a **draft** PR against the
-base (`base.branch`).
+Run `delivery` after committing. On error or `publish: false`, stop without pushing.
+Otherwise push only this branch and create a **draft** PR against `base.branch`. A ledger-only
+PR carries scan positions, decisions and failed attempts even when there is no code change.
+A log line alone never warrants a PR. State is durable only after merge. Report a missing
+publication channel to the maintainer so they can recover the changes from the work branch.
 
-- There is at least one commit implemented in 4
-- The ledger has new items (including `needs-decision` items and findings) or imported declines
-
-If neither holds, do not push and do not create a PR. For the PR body, take the output of
+For the PR body, take the output of
 `render pr` and add the verification results (gate differences from the baseline) and points
 for a human to look at (`needs-decision` items, judgment calls you were unsure about). Do not
 merge. If pushing or creating the PR fails, do not persist; say so in the final report and stop.

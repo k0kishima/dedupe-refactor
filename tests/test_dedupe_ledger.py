@@ -338,9 +338,12 @@ class ReconcileTest(LedgerTestCase):
         self.commit_all("two declined PRs")
         self.assertEqual(self.preflight()["mode"], "suspended")
 
-        self.assertEqual(self.cli_json("resume"), {"declinedStreak": 0})
+        self.git("checkout", "-qb", "resume")
+        self.assertEqual(self.cli_json("resume")["declinedStreak"], 0)
         self.assertEqual(self.read_ledger()["declinedStreak"], 0)
         self.commit_all("resume")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "resume")
         self.assertNotEqual(self.preflight()["mode"], "suspended")
 
     def test_issue_not_planned_declines(self):
@@ -566,6 +569,121 @@ class ForkPrTest(LedgerTestCase):
                 self.set_pr("CLOSED", sha, extra)
 
                 self.assert_nothing_taken(self.preflight("--manual"), before)
+
+
+class NightlyCycleTest(LedgerTestCase):
+    def start(self):
+        run = self.preflight()
+        self.git("checkout", "-qb", run["branch"])
+        return run
+
+    def land(self, run):
+        self.cli_json("record-run", "--mode", run["mode"], "--gates", "pass")
+        self.commit_all("save run")
+        self.assertTrue(self.cli_json("delivery")["publish"])
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", run["branch"])
+
+    def test_empty_scans_advance_once_even_with_merged_checkpoint_pr(self):
+        self.write_ledger(dedupe_ledger.empty_ledger())
+        self.commit_all("new ledger")
+        for mode in ("full", "incremental"):
+            run = self.start()
+            self.assertEqual(run["mode"], mode)
+            self.cli_json("set-scan", "--mode", mode, "--commit", run["base"]["sha"])
+            self.land(run)
+            self.set_gh(prs=[dict(number=9, state="MERGED", headRefName=run["branch"], isCrossRepository=False)])
+            self.assertEqual(self.preflight()["mode"], "noop")
+            (self.work / "src/a.py").write_text("a = 2\n")
+            if mode == "full":
+                self.commit_all("a change")
+
+    def test_adoption_gets_one_checkpoint(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="pr-open")])
+        self.commit_all("outside adoption")
+        run = self.start()
+        self.assertEqual(run["mode"], "checkpoint")
+        self.land(run)
+        self.assertEqual(self.preflight()["mode"], "noop")
+        self.assertEqual(self.items()["D-0001"]["status"], "done")
+
+    def test_failure_count_survives_between_runs(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("remaining work")
+        for count in (1, 2):
+            run = self.start()
+            self.assertEqual(run["mode"], "drain")
+            self.assertEqual(self.cli_json("set", "D-0001", "--attempt")["attempts"], count)
+            self.land(run)
+        self.assertEqual(self.preflight()["mode"], "noop")
+        self.assertEqual(self.cli_json("pick"), [])
+        self.assertEqual(self.items()["D-0001"]["status"], "needs-decision")
+
+    def test_resume_replays_discarded_declines(self):
+        prs = []
+        for n in (1, 2):
+            branch = PREFIX + str(n)
+            item = make_item(f"D-{n:04}", status="pr-open", branch=branch)
+            self.push_pr_branch(n, branch, self.base_ledger(nextId=n+1, items=[item]))
+            prs.append(dict(number=n, state="CLOSED", headRefName=branch, isCrossRepository=False))
+        self.set_gh(prs=prs)
+        self.assertEqual(self.preflight()["mode"], "suspended")
+        self.git("restore", "--", LEDGER_DIR + "/ledger.json")
+        self.git("checkout", "-qb", "resume")
+        self.cli_json("resume")
+        self.assertEqual(self.read_ledger()["reconciledPrs"], [1, 2])
+        self.commit_all("acknowledge declines")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "resume")
+        self.assertEqual(self.preflight()["mode"], "noop")
+
+    def test_failed_read_does_not_consume_a_decline(self):
+        self.set_gh(prs=[dict(number=8, state="CLOSED", headRefName=PREFIX+"8", isCrossRepository=False)])
+        self.assertEqual(self.cli("preflight")[0], 1)
+        self.assertEqual(self.read_ledger()["reconciledPrs"], [])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_same_day_new_count_and_pr_are_per_run(self):
+        self.write_ledger(dedupe_ledger.empty_ledger())
+        self.commit_all("first inventory")
+        run = self.start()
+        self.cli_json("set-scan", "--mode", "full", "--commit", run["base"]["sha"])
+        self.cli_json("add", "--title", "first only", "--lens", "1", "--locations", "src/a.py:1",
+                      "--plan", "extract", "--impact", "two", "--priority", "high")
+        self.land(run)
+        second = self.start()
+        self.assertNotEqual(second["runId"], run["runId"])
+        row = self.cli_json("record-run", "--mode", "drain", "--gates", "pass")
+        self.assertEqual(row["items"]["new"], 0)
+        self.assertNotIn("first only", self.cli("render", "pr")[1])
+        self.commit_all("log only")
+        self.assertFalse(self.cli_json("delivery")["publish"])
+
+    def test_no_gates_allows_inventory_only(self):
+        self.write_config(gates=[])
+        self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("no verification")
+        self.assertTrue(self.preflight()["auditOnly"])
+        self.assertEqual(self.cli_json("pick"), [])
+        self.assertEqual(self.cli("set", "D-0001", "--status", "pr-open", "--branch", "topic",
+                                  "--commit", self.head(), "--sites-before", "2", "--sites-after", "1")[0], 2)
+
+    def test_policy_change_holds_old_backlog(self):
+        self.write_config(restricted=["src/*.py"])
+        self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("new policy")
+        self.assertEqual(self.preflight()["mode"], "checkpoint")
+        self.assertEqual(self.items()["D-0001"]["status"], "needs-decision")
+        self.assertEqual(self.cli_json("pick"), [])
+
+    def test_delivery_refuses_failed_final_gate(self):
+        self.write_ledger(dedupe_ledger.empty_ledger())
+        self.commit_all("new ledger")
+        run = self.start()
+        self.cli_json("set-scan", "--mode", "full", "--commit", run["base"]["sha"])
+        self.cli_json("record-run", "--mode", "full", "--gates", "fail")
+        self.commit_all("failed")
+        self.assertEqual(self.cli("delivery")[0], 1)
 
 
 class ModeTest(LedgerTestCase):
@@ -801,9 +919,9 @@ class RunCommandTest(LedgerTestCase):
                                         "withdrawn": 0, "kept": 0, "sitesReduced": 2})
         self.assertEqual(row["totals"], {"done": 0, "declined": 1, "withdrawn": 0, "kept": 0,
                                          "sitesReduced": 0})
-        self.assertEqual(row["branch"], PREFIX + "20261205")
+        self.assertTrue(row["branch"].startswith(PREFIX + "20261205"))
         lines = (self.dir / "runs.jsonl").read_text().splitlines()
-        self.assertEqual(json.loads(lines[-1])["runId"], "2026-12-05")
+        self.assertEqual(json.loads(lines[-1])["runId"], self.items()["D-0003"]["createdRun"])
 
         code, trend = self.cli("render", "trend")
         self.assertEqual(code, 0)
@@ -846,7 +964,7 @@ class KeptJudgmentTest(LedgerTestCase):
         record = self.read_ledger()["kept"][0]
         self.assertEqual((record["status"], record["lens"]), ("active", 2))
         self.assertEqual(record["decidedCommit"], base)
-        self.assertEqual(record["decidedRun"], "2026-12-05")
+        self.assertTrue(record["decidedRun"].startswith("2026-12-05-"))
         self.assertEqual(record["locations"], ["src/a.py:1", "src/b.py:1"])
         self.assertEqual(self.read_ledger()["nextKeptId"], 2)
         # the same decision is not added twice
@@ -916,7 +1034,7 @@ class KeptJudgmentTest(LedgerTestCase):
         self.assertEqual(result["reconcile"]["expired"], ["K-0001"])
         kept = {k["id"]: k for k in self.read_ledger()["kept"]}
         self.assertEqual(kept["K-0001"]["status"], "expired")
-        self.assertEqual(kept["K-0001"]["expiredRun"], "2026-12-05")
+        self.assertEqual(kept["K-0001"]["expiredRun"], result["runId"])
         self.assertIn("src/a.py", kept["K-0001"]["expiredReason"])
         self.assertEqual(kept["K-0002"]["status"], "active")
         self.commit_all("record the expiry")
