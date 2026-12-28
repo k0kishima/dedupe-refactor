@@ -10,6 +10,7 @@ package = false
 
 [dependency-groups]
 dev = [
+    "pre-commit>=4.0.0",
     "pytest>=8.0.0",
     "pytest-xdist>=3.6.0",
     # Pinned exactly: the findings change between versions.
