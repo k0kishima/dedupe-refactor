@@ -93,13 +93,21 @@ VENDOR_FILE = "vendor.json"
 VERSION_FILE = "VERSION"
 # Shown whenever generic files are not overwritten. A translation is the likeliest legitimate edit, and
 # --force would replace it with the English original
-REFUSAL_HINT = ("nothing was overwritten. A translated copy also counts as edited: "
-                "check the differences first, then rerun with --force to overwrite")
+REFUSAL_HINT = (
+    "nothing was overwritten. A translated copy also counts as edited: "
+    "check the differences first, then rerun with --force to overwrite"
+)
 IGNORE_FILES = [".prettierignore", ".eslintignore"]
 IGNORE_LINE = ".maintenance/"
 # Spellings that count as already ignoring `.maintenance/`
-IGNORE_EQUIVALENTS = {".maintenance", ".maintenance/", "/.maintenance", "/.maintenance/",
-                      ".maintenance/**", "/.maintenance/**"}
+IGNORE_EQUIVALENTS = {
+    ".maintenance",
+    ".maintenance/",
+    "/.maintenance",
+    "/.maintenance/",
+    ".maintenance/**",
+    "/.maintenance/**",
+}
 # Same shape as dedupe_ledger.empty_ledger() (a test checks that they match). This script imports no
 # sibling file so that it runs standalone, hence the copy
 EMPTY_LEDGER = {
@@ -142,7 +150,7 @@ def strip_frontmatter(text: str) -> str:
         return text
     for i in range(1, len(lines)):
         if lines[i].rstrip("\r\n") == "---":
-            rest = lines[i + 1:]
+            rest = lines[i + 1 :]
             while rest and not rest[0].strip():
                 rest = rest[1:]
             return "".join(rest)
@@ -208,8 +216,11 @@ def detect_base_branch(root: Path) -> str | None:
         return ref.split("/", 1)[1]
     # Setup normally runs on a topic branch. Never assume that branch is the merge target.
     current = git(root, "branch", "--show-current")
-    candidates = [name for name in ("main", "master")
-                  if current == name or git(root, "rev-parse", "--verify", f"refs/heads/{name}")]
+    candidates = [
+        name
+        for name in ("main", "master")
+        if current == name or git(root, "rev-parse", "--verify", f"refs/heads/{name}")
+    ]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -228,13 +239,22 @@ def ignore_status(root: Path) -> dict[str, bool | None]:
 
 def run_checks(root: Path, is_git: bool, base: str | None) -> str | None:
     print("== checks")
-    note("ok" if is_git else "ng", f"Git repository: {root}" if is_git else f"not a Git repository: {root}")
+    note(
+        "ok" if is_git else "ng",
+        f"Git repository: {root}" if is_git else f"not a Git repository: {root}",
+    )
     base = base or (detect_base_branch(root) if is_git else None)
     note("ok" if base else "warn", f"base branch: {base or 'unknown (supply --base)'}")
     for tool in ["python3", "npx"]:
-        note("ok" if shutil.which(tool) else "warn", f"{tool}: {'found' if shutil.which(tool) else 'not found'}")
+        note(
+            "ok" if shutil.which(tool) else "warn",
+            f"{tool}: {'found' if shutil.which(tool) else 'not found'}",
+        )
     deployed = (root / TARGET_REL / VENDOR_FILE).is_file()
-    note("info", f"{TARGET_REL}: {'already deployed (use --update for the generic files)' if deployed else 'not deployed yet'}")
+    note(
+        "info",
+        f"{TARGET_REL}: {'already deployed (use --update for the generic files)' if deployed else 'not deployed yet'}",
+    )
     for name, has in ignore_status(root).items():
         if has is None:
             note("info", f"{name}: absent (not created)")
@@ -312,17 +332,25 @@ def deploy(root: Path, skill_dir: Path, base: str | None, force: bool) -> int:
         # Already deployed. Replacing generic files is left to --update, which checks for hand edits
         note("keep", f"generic files and {VENDOR_FILE} left as they are (use --update)")
     else:
-        conflicts = [n for n, c in contents.items()
-                     if (target / n).exists() and (target / n).read_bytes() != c.encode("utf-8")]
+        conflicts = [
+            n
+            for n, c in contents.items()
+            if (target / n).exists() and (target / n).read_bytes() != c.encode("utf-8")
+        ]
         if conflicts and not force:
-            print(f"error: {conflicts} already exist in {target} without {VENDOR_FILE}; "
-                  f"{REFUSAL_HINT}", file=sys.stderr)
+            print(
+                f"error: {conflicts} already exist in {target} without {VENDOR_FILE}; "
+                f"{REFUSAL_HINT}",
+                file=sys.stderr,
+            )
             return 1
         for name, text in contents.items():
             write_if_changed(target / name, text)
         write_vendor(target, record)
     create_if_missing(target / "config.json", render_config(skill_dir, base))
-    create_if_missing(target / "jscpd.json", (skill_dir / "templates" / "jscpd.json").read_text(encoding="utf-8"))
+    create_if_missing(
+        target / "jscpd.json", (skill_dir / "templates" / "jscpd.json").read_text(encoding="utf-8")
+    )
     create_if_missing(target / "ledger.json", dump_json(EMPTY_LEDGER))
     create_if_missing(target / "runs.jsonl", "")
     print("== ignore files")
@@ -367,19 +395,28 @@ def update(root: Path, skill_dir: Path, force: bool, check_only: bool = False) -
     target = root / TARGET_REL
     vendor = read_json(target / VENDOR_FILE)
     if not isinstance(vendor, dict):
-        print(f"error: {target / VENDOR_FILE} not found; deploy first (run without --update)", file=sys.stderr)
+        print(
+            f"error: {target / VENDOR_FILE} not found; deploy first (run without --update)",
+            file=sys.stderr,
+        )
         return 1
     contents = generic_contents(skill_dir)
     record = vendor_record(skill_dir, contents)  # fails before anything is written
     # Shown even when the update is then refused: it matters for deciding whether to use --force
     if vendor.get("source") != SOURCE_URL:
-        note("info", f"source differs: {vendor.get('source') or 'unknown'} (recorded) -> {SOURCE_URL} (this skill)")
+        note(
+            "info",
+            f"source differs: {vendor.get('source') or 'unknown'} (recorded) -> {SOURCE_URL} (this skill)",
+        )
     recorded = vendor.get("files") or {}
     retired, retired_edited = retired_files(target, recorded)
     edited = edited_files(target, contents, recorded) + retired_edited
     if edited and not force:
-        print(f"error: {edited} in {target} differ from {VENDOR_FILE} or are not recorded in it "
-              f"(edited or added by hand?); {REFUSAL_HINT}", file=sys.stderr)
+        print(
+            f"error: {edited} in {target} differ from {VENDOR_FILE} or are not recorded in it "
+            f"(edited or added by hand?); {REFUSAL_HINT}",
+            file=sys.stderr,
+        )
         return 1
     if check_only:
         print("== update preview (no writes)")
@@ -407,20 +444,32 @@ def print_next_steps(root: Path) -> None:
     print("== next steps (this script does not commit or push)")
     print(f"""\
   1. Read {TARGET_REL}/config.json: baseBranch and scan.exclude.
-  2. Commit {TARGET_REL}/ (and the ignore files if changed) on a branch and land it on {cfg.get('baseBranch', 'main')}.
+  2. Commit {TARGET_REL}/ (and the ignore files if changed) on a branch and land it on {cfg.get("baseBranch", "main")}.
   3. Link {TARGET_REL}/README.md from the repository's CONTRIBUTING or README, so that outside
      contributors find how to take part.""")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--base", help="target base branch for a new deployment")
     ap.add_argument("--repo", help="target repository (default: the current directory)")
-    ap.add_argument("--skill-dir", help="dedupe-refactor skill directory (default: the parent of scripts/)")
-    ap.add_argument("--gates", help=argparse.SUPPRESS)  # accepted and ignored; gates left with unattended runs
-    ap.add_argument("--check-only", action="store_true", help="show the checks and exit without writing")
-    ap.add_argument("--update", action="store_true", help="replace the generic files and vendor.json only")
-    ap.add_argument("--force", action="store_true", help="overwrite generic files edited or added by hand")
+    ap.add_argument(
+        "--skill-dir", help="dedupe-refactor skill directory (default: the parent of scripts/)"
+    )
+    ap.add_argument(
+        "--gates", help=argparse.SUPPRESS
+    )  # accepted and ignored; gates left with unattended runs
+    ap.add_argument(
+        "--check-only", action="store_true", help="show the checks and exit without writing"
+    )
+    ap.add_argument(
+        "--update", action="store_true", help="replace the generic files and vendor.json only"
+    )
+    ap.add_argument(
+        "--force", action="store_true", help="overwrite generic files edited or added by hand"
+    )
     a = ap.parse_args(argv)
 
     skill_dir = Path(a.skill_dir).resolve() if a.skill_dir else DEFAULT_SKILL_DIR
@@ -434,7 +483,10 @@ def main(argv: list[str] | None = None) -> int:
         # Re-running setup must never turn a deletion into a plausible empty history.
         for name in ("ledger.json", "runs.jsonl"):
             if not (target / name).is_file():
-                print(f"error: restore missing {name} before updating this deployment", file=sys.stderr)
+                print(
+                    f"error: restore missing {name} before updating this deployment",
+                    file=sys.stderr,
+                )
                 return 1
     if a.update:
         if not is_git:
@@ -444,13 +496,20 @@ def main(argv: list[str] | None = None) -> int:
 
     base = run_checks(root, is_git, a.base)
     if is_git and not (root / TARGET_REL / "config.json").exists():
-        if not base or base.startswith("-") or git(root, "check-ref-format", "--branch", base) != base:
+        if (
+            not base
+            or base.startswith("-")
+            or git(root, "check-ref-format", "--branch", base) != base
+        ):
             print("error: supply a valid target branch with --base", file=sys.stderr)
             return 1
     if a.check_only:
         return 0
     if not is_git:
-        print(f"error: {root} is not a Git repository (the ledger lives in its history)", file=sys.stderr)
+        print(
+            f"error: {root} is not a Git repository (the ledger lives in its history)",
+            file=sys.stderr,
+        )
         return 1
     rc = deploy(root, skill_dir, base, a.force)
     if rc == 0:
