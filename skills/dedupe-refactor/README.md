@@ -28,25 +28,31 @@ Every run is started by a person and stops for approval. There is no unattended 
 ### Upgrading a deployment that had unattended runs
 
 1. Stop the scheduled run first, wherever it is registered. This skill never registered or
-   removed it for you, and the commands its prompt calls no longer exist
+   removed it for you, and the commands its prompt calls no longer exist (`pick`, `budget`,
+   `issue-candidates`, `delivery`, `resume` and `render pr`). `preflight --manual` is now plain
+   `preflight`; the old flags are still accepted
 2. Resolve pending work with the maintainers. A closed PR does not prove rejection.
    Check the base and compare titles, locations and history before reusing any ID.
    For an idea absent from the base, add a reviewed record under a fresh ID on a work
    branch after upgrade. Record an actual rejection with
    `ledger.py set <ID> --status declined --reason "<why>"`. Never import a PR ledger wholesale.
-3. Run `ledger_setup.py --update` on a work branch. It replaces the copies and removes
-   `runbook.md`. An edited or unrecorded runbook blocks the **whole update** unless forced.
+3. Run `ledger_setup.py --update` on a work branch (earlier copies call this script
+   `nightly_setup.py`). It replaces the copies and removes `runbook.md`. An edited or
+   unrecorded runbook blocks the **whole update** unless forced.
 4. Review old policies before removing ignored keys `gates`, `caps`, `restricted`, `issues` and
    `branchPrefix`. Preserve required checks and protected areas in repository instructions or CI.
    Setup leaves `config.json` unchanged. A normal approval cannot override those restrictions.
-5. The ledger is upgraded to schema 3 the next time a command writes it. `reconciledPrs` and
-   `declinedStreak` are dropped, and `attempts` on old items is kept but unused. Items stay as
-   they are: an `open` item is no longer implemented by anything until someone approves it
+5. The ledger is upgraded to schema 3 the next time a command writes it. Schema 1 and 2 ledgers
+   stay readable, and recorded run rows do not change. `reconciledPrs` and `declinedStreak`
+   are dropped, and `attempts` on old items is kept but unused. Items stay as they are: an
+   `open` item is no longer implemented by anything until someone approves it
 6. The old issue labels are ignored. Check other automation before changing them.
 7. Finish open runs before updating. A pre-checkpoint branch cannot recover a lost run ID.
    Restore missing ledger or history files from Git before setup. Even a forced refresh
    refuses a deployment missing either file.
    Verify the source commit and hashes in vendor.json even when VERSION has not changed.
+   VERSION names the first release and stays the same until then, so only the commit tells
+   two copies apart.
 
 ## Where you approve
 
