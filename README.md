@@ -139,20 +139,21 @@ stops at the table before changing code.
 
 ## Version and license
 
-`skills/dedupe-refactor/VERSION` identifies the files even in an archive. A release is
-identified by a matching Git tag. Development snapshots can precede their tag. Setup
-records the version and, when available, the checkout commit in the target's `vendor.json`.
+The project has not been released yet. `skills/dedupe-refactor/VERSION` is the version the first
+release will carry, and it does not change until then; commands and the ledger format can still
+change. The file exists so that the copies can be identified even in an archive: setup records
+it and, when available, the checkout commit in the target's `vendor.json`. Before the release
+the commit is what tells two copies apart.
 
-Versions below 1.0.0 are betas: commands and the ledger format can still change between them.
+### Updating earlier private deployments
 
-### Updating from 0.1.0
-
-0.2.0 removes unattended runs. The commands `pick`, `budget`, `issue-candidates`, `delivery`,
-`resume` and `render pr` are gone, `nightly_setup.py` is now `ledger_setup.py`, and
-`preflight --manual` is plain `preflight` (the old flags are still accepted). The ledger moves to
-schema 3 on the next write; schema 1 and 2 ledgers remain readable and historical run rows stay
-intact. The undecided clone counts use a new matching rule and are marked in the trend table where
-they are not comparable. If a schedule was running, stop it first: see the
+Deployments made from earlier private copies had unattended runs, which were removed. The commands
+`pick`, `budget`, `issue-candidates`, `delivery`, `resume` and `render pr` are gone,
+`nightly_setup.py` is now `ledger_setup.py`, and `preflight --manual` is plain `preflight` (the old
+flags are still accepted). The ledger moves to schema 3 on the next write; schema 1 and 2 ledgers
+remain readable and historical run rows stay intact. The undecided clone counts use a new matching
+rule and are marked in the trend table where they are not comparable. If a schedule was running,
+stop it first: see the
 [upgrade steps](skills/dedupe-refactor/README.md#upgrading-a-deployment-that-had-unattended-runs).
 
 [MIT](LICENSE). The skill works by placing copies of its files in your repository, and MIT was

@@ -311,7 +311,7 @@ establish convergence.
 
 ## Remove unattended runs (2026-12-28)
 
-An independent review of the 0.1.0 tree ran the ledger script through simulated sequences of
+An independent review before the first release ran the ledger script through simulated sequences of
 nights in temporary repositories, with a fake `gh` and jscpd 5.4.3. Most of what it found existed
 only in unattended runs:
 
