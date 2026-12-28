@@ -17,11 +17,13 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/dedupe-refactor/scripts/l
 REAL_SKILL = SCRIPT.parent.parent
 REAL_TEMPLATES = REAL_SKILL / "templates"
 spec = importlib.util.spec_from_file_location("ledger_setup", SCRIPT)
+assert spec and spec.loader
 ledger_setup = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ledger_setup
 spec.loader.exec_module(ledger_setup)
 LEDGER_SCRIPT = SCRIPT.parent / "dedupe_ledger.py"
 ledger_spec = importlib.util.spec_from_file_location("dedupe_ledger_for_setup", LEDGER_SCRIPT)
+assert ledger_spec and ledger_spec.loader
 dedupe_ledger = importlib.util.module_from_spec(ledger_spec)
 sys.modules[ledger_spec.name] = dedupe_ledger
 ledger_spec.loader.exec_module(dedupe_ledger)
@@ -43,9 +45,13 @@ second half – end
 """
 GENERIC = ["ledger.py", "procedure.md", "README.md", "LICENSE"]
 SCHEMA_1_GENERIC = ["ledger.py", "procedure.md", "runbook.md"]
-FILES = GENERIC + [
+FILES = [
+    *GENERIC,
     "vendor.json",
-    "config.json", "jscpd.json", "ledger.json", "runs.jsonl",
+    "config.json",
+    "jscpd.json",
+    "ledger.json",
+    "runs.jsonl",
 ]
 
 
@@ -68,7 +74,9 @@ class LedgerSetupTest(unittest.TestCase):
             (self.skill / "templates" / name).write_bytes((REAL_TEMPLATES / name).read_bytes())
         (self.skill / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
         (self.skill / "scripts" / "dedupe_ledger.py").write_text("print('v1')\n", encoding="utf-8")
-        (self.skill / "templates" / "deployed-readme.md").write_text("# guide v1\n", encoding="utf-8")
+        (self.skill / "templates" / "deployed-readme.md").write_text(
+            "# guide v1\n", encoding="utf-8"
+        )
         (self.skill / "LICENSE").write_text("MIT License\n", encoding="utf-8")
         (self.skill / "VERSION").write_text("1.2.3\n", encoding="utf-8")
         self.target = self.repo / ".maintenance" / "dedupe"
@@ -76,7 +84,9 @@ class LedgerSetupTest(unittest.TestCase):
     def run_setup(self, *args: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = ledger_setup.main(["--repo", str(self.repo), "--skill-dir", str(self.skill), *args])
+            rc = ledger_setup.main(
+                ["--repo", str(self.repo), "--skill-dir", str(self.skill), *args]
+            )
         return rc, out.getvalue(), err.getvalue()
 
     def snapshot(self) -> dict:
@@ -103,10 +113,17 @@ class LedgerSetupTest(unittest.TestCase):
         for name in SCHEMA_1_GENERIC:
             (self.target / name).write_text(f"old {name}\n", encoding="utf-8")
         record = {
-            "schema": 1, "source": "old-private-source", "commit": "0" * 40, "date": "2026-01-01",
-            "files": {n: hashlib.sha256(f"old {n}\n".encode()).hexdigest() for n in SCHEMA_1_GENERIC},
+            "schema": 1,
+            "source": "old-private-source",
+            "commit": "0" * 40,
+            "date": "2026-01-01",
+            "files": {
+                n: hashlib.sha256(f"old {n}\n".encode()).hexdigest() for n in SCHEMA_1_GENERIC
+            },
         }
-        (self.target / "vendor.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        (self.target / "vendor.json").write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8"
+        )
 
     def test_first_deploy_creates_the_generic_and_repository_files(self) -> None:
         rc, out, _ = self.run_setup()
@@ -117,8 +134,10 @@ class LedgerSetupTest(unittest.TestCase):
         self.assertEqual(ledger["nextId"], 1)
         self.assertEqual((self.target / "runs.jsonl").read_text(), "")
         self.assertEqual(self.config()["baseBranch"], "main")
-        self.assertEqual(self.config()["scan"]["exclude"],
-                         json.loads((REAL_TEMPLATES / "jscpd.json").read_text())["ignore"])
+        self.assertEqual(
+            self.config()["scan"]["exclude"],
+            json.loads((REAL_TEMPLATES / "jscpd.json").read_text())["ignore"],
+        )
         self.assertEqual(sorted(self.config()), ["baseBranch", "measure", "scan", "schema"])
         self.assertNotIn("gh ", out)
         self.assertNotIn("label", out)
@@ -157,7 +176,9 @@ class LedgerSetupTest(unittest.TestCase):
     def test_vendor_is_not_rewritten_when_only_the_date_differs(self) -> None:
         self.run_setup()
         path = self.target / "vendor.json"
-        path.write_text(json.dumps({**self.vendor(), "date": "2026-01-01"}, indent=2) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps({**self.vendor(), "date": "2026-01-01"}, indent=2) + "\n", encoding="utf-8"
+        )
         before = self.snapshot()
         self.run_setup("--update")
         self.assertEqual(self.snapshot(), before)
@@ -172,20 +193,38 @@ class LedgerSetupTest(unittest.TestCase):
         self.run_setup()
         vendor = self.vendor()
         self.assertEqual(
-            list(vendor), ["schema", "source", "version", "commit", "date", "license", "files"])
+            list(vendor), ["schema", "source", "version", "commit", "date", "license", "files"]
+        )
         self.assertEqual(vendor["schema"], 2)
         self.assertEqual(vendor["source"], "https://github.com/k0kishima/dedupe-refactor")
         self.assertEqual(vendor["version"], "1.2.3")
         self.assertIsNone(vendor["commit"])  # the fake skill dir is not a Git checkout
         self.assertRegex(vendor["date"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(vendor["license"], "MIT")
-        self.assertEqual(vendor["files"], {
-            name: hashlib.sha256((self.target / name).read_bytes()).hexdigest() for name in GENERIC})
+        self.assertEqual(
+            vendor["files"],
+            {
+                name: hashlib.sha256((self.target / name).read_bytes()).hexdigest()
+                for name in GENERIC
+            },
+        )
 
     def test_vendor_records_the_commit_of_the_skill_checkout(self) -> None:
         git(self.skill, "init", "-q")
-        git(self.skill, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
-            "commit", "-q", "--allow-empty", "-m", "skill")
+        git(
+            self.skill,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "skill",
+        )
         self.run_setup()
         self.assertEqual(self.vendor()["commit"], ledger_setup.git(self.skill, "rev-parse", "HEAD"))
         self.assertRegex(self.vendor()["commit"], r"^[0-9a-f]{40}$")
@@ -222,10 +261,14 @@ class LedgerSetupTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         rc, _, _ = self.run_setup("--update", "--force")
         self.assertEqual(rc, 0)
-        self.assertTrue((self.target / "procedure.md").read_text(encoding="utf-8").startswith("# Dedupe\n"))
+        self.assertTrue(
+            (self.target / "procedure.md").read_text(encoding="utf-8").startswith("# Dedupe\n")
+        )
         self.assertEqual(self.vendor()["schema"], 2)
 
-    def test_update_refuses_a_readme_the_record_does_not_know_unless_it_is_the_new_one(self) -> None:
+    def test_update_refuses_a_readme_the_record_does_not_know_unless_it_is_the_new_one(
+        self,
+    ) -> None:
         self.make_schema_1_deployment()
         readme = self.target / "README.md"
         readme.write_bytes(b"our own notes \xff\n")  # not UTF-8: still refused, not a crash
@@ -263,13 +306,17 @@ class LedgerSetupTest(unittest.TestCase):
 
     def test_update_replaces_generic_files_and_vendor(self) -> None:
         self.run_setup()
-        (self.skill / "templates" / "deployed-readme.md").write_text("# guide v2\n", encoding="utf-8")
+        (self.skill / "templates" / "deployed-readme.md").write_text(
+            "# guide v2\n", encoding="utf-8"
+        )
         rc, _, _ = self.run_setup()  # a plain rerun leaves the generic files alone
         self.assertEqual((self.target / "README.md").read_text(), "# guide v1\n")
         rc, _, _ = self.run_setup("--update")
         self.assertEqual(rc, 0)
         self.assertEqual((self.target / "README.md").read_text(), "# guide v2\n")
-        self.assertEqual(self.vendor()["files"]["README.md"], hashlib.sha256(b"# guide v2\n").hexdigest())
+        self.assertEqual(
+            self.vendor()["files"]["README.md"], hashlib.sha256(b"# guide v2\n").hexdigest()
+        )
 
     def test_update_removes_the_retired_runbook(self) -> None:
         # the procedure for unattended runs would otherwise stay next to a ledger script that no
@@ -299,7 +346,9 @@ class LedgerSetupTest(unittest.TestCase):
     def test_update_refuses_hand_edited_generic_file_unless_forced(self) -> None:
         self.run_setup()
         (self.target / "ledger.py").write_text("print('local fix')\n", encoding="utf-8")
-        (self.skill / "templates" / "deployed-readme.md").write_text("# guide v2\n", encoding="utf-8")
+        (self.skill / "templates" / "deployed-readme.md").write_text(
+            "# guide v2\n", encoding="utf-8"
+        )
         rc, _, err = self.run_setup("--update")
         self.assertEqual(rc, 1)
         self.assertIn("ledger.py", err)
@@ -345,18 +394,24 @@ class LedgerSetupTest(unittest.TestCase):
         self.assertRegex(ledger_setup.skill_version(REAL_SKILL), r"^\d+\.\d+\.\d+$")
         text = (REAL_SKILL / "LICENSE").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("MIT License\n"))
-        self.assertIn("The above copyright notice and this permission notice shall be included", text)
+        self.assertIn(
+            "The above copyright notice and this permission notice shall be included", text
+        )
 
     def test_guide_shows_only_commands_the_ledger_script_accepts(self) -> None:
         text = (REAL_TEMPLATES / "deployed-readme.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(text.splitlines()), 80)
-        lines = [ln for block in re.findall(r"```sh\n(.*?)```", text, re.S) for ln in block.splitlines()]
+        lines = [
+            ln for block in re.findall(r"```sh\n(.*?)```", text, re.S) for ln in block.splitlines()
+        ]
         lines += re.findall(r"`(ledger\.py set [^`]+)`", text)
         parser = dedupe_ledger.build_parser()
         commands = []
         for line in lines:
             args = re.sub(r"<[^>]+>", "1", line.split("ledger.py ", 1)[1])
-            commands.append(parser.parse_args(shlex.split(args)).command)  # exits on an unknown option
+            commands.append(
+                parser.parse_args(shlex.split(args)).command
+            )  # exits on an unknown option
         self.assertEqual(commands, ["list", "preflight", "set", "record-run", "set", "set"])
 
     def test_documents_name_only_commands_the_ledger_script_has(self) -> None:
@@ -364,8 +419,13 @@ class LedgerSetupTest(unittest.TestCase):
         # document still tells the agent to run fails only when someone follows it
         parser = dedupe_ledger.build_parser()
         known = set(next(a for a in parser._actions if a.dest == "command").choices)
-        for path in (REAL_SKILL / "SKILL.md", REAL_SKILL / "references/ledger.md", REAL_SKILL / "README.md",
-                     REAL_TEMPLATES / "deployed-readme.md", REAL_SKILL.parents[1] / "README.md"):
+        for path in (
+            REAL_SKILL / "SKILL.md",
+            REAL_SKILL / "references/ledger.md",
+            REAL_SKILL / "README.md",
+            REAL_TEMPLATES / "deployed-readme.md",
+            REAL_SKILL.parents[1] / "README.md",
+        ):
             text = path.read_text(encoding="utf-8")
             named = set(re.findall(r"(?:`|dedupe/)ledger\.py ([a-z][a-z-]+)", text))
             with self.subTest(path.name):

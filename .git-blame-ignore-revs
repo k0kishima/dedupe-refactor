@@ -1,0 +1,5 @@
+# Commits that only change formatting. GitHub skips them in blame; locally, run
+# git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Format the scripts and tests with ruff
+2b979709271e311cb6f144d1908951b02355052a

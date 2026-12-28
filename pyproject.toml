@@ -1,0 +1,54 @@
+# Development tools only. The scripts themselves use the standard library alone, and
+# `python3 -m unittest discover -s tests` keeps working without installing anything listed here.
+[project]
+name = "dedupe-refactor-dev"
+version = "0"
+requires-python = ">=3.9"
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.0.0",
+    "pytest>=8.0.0",
+    "pytest-xdist>=3.6.0",
+    # Pinned exactly: the findings change between versions.
+    "ruff==0.15.21",
+    "ty==1.5.0",
+]
+
+[tool.pytest.ini_options]
+# Most of the time goes to waiting for git subprocesses in temporary repositories, so the tests run in
+# four processes. Use `-n 0` to run them in one.
+addopts = "-q -n 4"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+# The fixture contains duplication and other flaws on purpose, and the probe stays independent of edits.
+extend-exclude = ["evaluation"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "SIM", "RET", "PIE", "RUF"]
+ignore = [
+    "E501",    # line length: the formatter wraps code, and long strings and comments are left alone
+    "RUF001", "RUF002", "RUF003",  # non-ASCII text is test data here
+    "RET504",  # a named result before return can be easier to read
+    "SIM102",  # nested ifs separate a condition from the check it guards
+    "C408",    # dict(key=...) is used for compact expected values in tests
+]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+
+[tool.ty.environment]
+# The oldest supported version, so that newer standard library APIs are reported.
+python-version = "3.9"
+
+[tool.ty.src]
+exclude = ["evaluation"]
+
+[tool.ty.rules]
+unused-ignore-comment = "error"
