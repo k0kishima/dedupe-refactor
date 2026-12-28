@@ -114,7 +114,7 @@ LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
 JUDGMENT_CHURN_RATIO = 0.5
 # Item statuses that count as already handled by the ledger and are therefore left out of the undecided
 # clone count. stale means the location vanished or a withdrawal expired, and counts as not handled
-JUDGED_ITEM_STATUSES = ("open", "pr-open", "done", "declined", "withdrawn", "needs-decision")
+JUDGED_ITEM_STATUSES = ("open", "pr-open", "declined", "withdrawn", "needs-decision")
 
 # Allowed state transitions. done means adopted and is terminal. declined is a human rejection, so it
 # never moves unless a human explicitly sets it back to open (a guard against re-proposing it). withdrawn
@@ -565,6 +565,19 @@ def validate_ledger(ledger: dict) -> list:
         sites = (item.get("sitesBefore"), item.get("sitesAfter"))
         if sites != (None, None) and sites_error(*sites):
             errors.append(f"{where}.sitesBefore / sitesAfter: {sites_error(*sites)}")
+        if item.get("target") is not None and not isinstance(item["target"], str):
+            errors.append(f"{where}.target must be a string")
+        reviews = item.get("reviews", [])
+        if not isinstance(reviews, list) or not all(isinstance(r, dict) and
+                r.get("outcome") in ("maintained", "retired") for r in reviews):
+            errors.append(f"{where}.reviews must contain follow-up observations")
+    adopted = {i["id"] for i in items if isinstance(i, dict) and i.get("status") == "done"
+               and isinstance(i.get("id"), str)}
+    for item in items:
+        if isinstance(item, dict) and item.get("recurrenceOf") is not None:
+            parent = item["recurrenceOf"]
+            if not isinstance(parent, str) or parent not in adopted or parent == item.get("id"):
+                errors.append("recurrenceOf must reference another adopted item")
     findings = ledger.get("findings")
     if not isinstance(findings, list):
         errors.append("ledger.findings must be an array")
@@ -618,6 +631,11 @@ def validate_ledger(ledger: dict) -> list:
             errors.append(f"{where}.lens must be an integer >= 1 or null")
         if record.get("decidedCommit") is not None and not isinstance(record.get("decidedCommit"), str):
             errors.append(f"{where}.decidedCommit must be a string or null")
+    for record in items + kept:
+        if isinstance(record, dict):
+            keys = record.get("cloneKeys", [])
+            if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                errors.append("cloneKeys must be a list of strings")
     return errors
 
 
@@ -1246,7 +1264,11 @@ def record_reason(record: dict) -> str:
     reason = one_line(record.get("reason"))
     if record.get("status") == "expired" and record.get("expiredReason"):
         reason = f"{reason} (expired: {one_line(record['expiredReason'])})"
-    return reason
+    if record.get("target"):
+        reason += f" [target: {one_line(record['target'])}]"
+    if record.get("recurrenceOf"):
+        reason += f" [recurrence of {record['recurrenceOf']}]"
+    return reason.strip()
 
 
 def cmd_list(ctx: Context, args: argparse.Namespace) -> int:
@@ -1303,8 +1325,8 @@ def check_priority(priority: str) -> None:
 
 def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     check_priority(args.priority)
-    if args.lens < 1:
-        raise UsageError("--lens must be >= 1")
+    if not 1 <= args.lens <= 5:
+        raise UsageError("--lens must be 1 through 5")
     locations = split_csv(args.locations)
     if not locations:
         raise UsageError("--locations needs at least one location")
@@ -1313,7 +1335,10 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     ledger = ctx.ledger
     item_id = _allocate(ledger["items"], "", "D", "nextId", ledger)
     run_id = ctx.run_id
+    if args.recurrence_of and item_by_id(ctx, args.recurrence_of)["status"] != "done":
+        raise UsageError("--recurrence-of needs an adopted item")
     ledger["items"].append({
+        "cloneKeys": matched_clones(ctx, locations), "recurrenceOf": args.recurrence_of,
         "id": item_id, "title": args.title, "lens": args.lens, "priority": args.priority,
         "status": args.status, "locations": locations, "plan": args.plan, "impact": args.impact,
         "createdRun": run_id, "updatedRun": run_id, "attempts": 0,
@@ -1373,6 +1398,7 @@ def cmd_keep(ctx: Context, args: argparse.Namespace) -> int:
             return 0
     kept_id = _allocate(ledger["kept"], "", "K", "nextKeptId", ledger)
     ledger["kept"].append({
+        "cloneKeys": matched_clones(ctx, locations),
         "id": kept_id, "title": args.title, "lens": args.lens, "locations": locations,
         "reason": args.reason, "status": "active", "decidedRun": ctx.run_id,
         "decidedCommit": judgment_commit(ctx), "expiredRun": None, "expiredReason": None,
@@ -1404,6 +1430,7 @@ def set_kept(ctx: Context, args: argparse.Namespace) -> int:
         record["expiredReason"] = args.reason
     else:
         record["status"] = "active"
+        record["cloneKeys"] = matched_clones(ctx, record["locations"])
         record["decidedRun"] = ctx.run_id
         record["decidedCommit"] = judgment_commit(ctx)
         record["expiredRun"] = None
@@ -1483,6 +1510,17 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     is required because an optional field gets forgotten and the total silently comes out small. Site
     counts can also be added to an already adopted item later.
     """
+    if args.outside_pr is not None:
+        state = ctx.fresh_state()
+        if (not state or not state["manual"] or state["branch"] == state["baseBranch"]
+                or state["branch"] != ctx.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+                or args.outside_pr < 1 or args.status != "pr-open" or not ITEM_ID_RE.match(args.id)
+                or not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.commit or "")
+                or not ctx.is_ancestor(args.commit, state["baseSha"])):
+            raise UsageError("--outside-pr requires manual preflight on a work branch and a merged commit")
+        args.reason = f"outside PR #{args.outside_pr}"
+    if (args.target or args.review) and not ITEM_ID_RE.match(args.id):
+        raise UsageError("--target and --review apply only to items")
     if KEPT_ID_RE.match(args.id):
         return set_kept(ctx, args)
     if FINDING_ID_RE.match(args.id):
@@ -1502,13 +1540,30 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     item = item_by_id(ctx, args.id)
     current = item.get("status")
     target = args.status
+    if args.outside_pr is not None:
+        if current not in ("open", "stale", "needs-decision"):
+            raise UsageError("outside adoption requires an open, stale or needs-decision item")
+        item["pr"] = args.outside_pr
+    if args.review:
+        if current != "done" or not args.reason or not args.reason.strip():
+            raise UsageError("--review needs a done item and --reason with verification evidence")
+        item.setdefault("reviews", []).append({"run": ctx.run_id, "outcome": args.review,
+                                               "reason": args.reason, "commit": judgment_commit(ctx)})
+        args.reason = None  # Preserve the reason the implementation was approved.
+    if args.target is not None:
+        if not args.target.strip() or (target or current) not in ("pr-open", "done"):
+            raise UsageError("--target needs a shared implementation for a pr-open or done item")
+        item["target"] = args.target
     sites_given = (args.sites_before, args.sites_after) != (None, None)
     if sites_given:
+        if args.sites_after == 0:
+            raise UsageError("count the shared implementation in the after total")
         problem = sites_error(args.sites_before, args.sites_after)
         if problem:
             raise UsageError(f"--sites-before / --sites-after: {problem}")
     if target is not None and target != current:
-        if target not in TRANSITIONS.get(current, ()):
+        outside_stale = current == "stale" and args.outside_pr is not None
+        if not outside_stale and target not in TRANSITIONS.get(current, ()):
             raise UsageError(f"{args.id}: {current} to {target} is not an allowed transition")
         if target == "pr-open":
             state = ctx.fresh_state()
@@ -1516,8 +1571,9 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
                 raise UsageError("unattended implementation requires configured gates")
         if target == "pr-open" and not (args.commit and args.branch):
             raise UsageError("pr-open requires --commit and --branch")
-        if target == "pr-open" and not sites_given and sites_error(item.get("sitesBefore"),
-                                                                    item.get("sitesAfter")):
+        if target == "pr-open" and not item.get("target"):
+            raise UsageError("pr-open requires --target (shared implementation)")
+        if target == "pr-open" and not sites_given:
             raise UsageError("pr-open requires --sites-before and --sites-after (site counts before and after consolidation)")
         if target in ("needs-decision", "declined", "withdrawn") and not args.reason:
             raise UsageError(f"{target} requires --reason")
@@ -1532,6 +1588,7 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
             item["commit"] = None
             item["sitesBefore"] = None
             item["sitesAfter"] = None
+            item.pop("target", None)
         if target == "open" and not args.reason:
             item["reason"] = None
         if target == "withdrawn":
@@ -1655,14 +1712,9 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     The config (jscpd.json) and version are pinned in the repository so counts compare across nights.
     The run goes on even if measurement fails, so a failure returns null and error with exit code 0.
 
-    The undecided clone count (`undecided`) is the number of duplicate pairs minus those the ledger
-    has already handled (judged_file_lists). The raw count is buried under clones deliberately
-    kept (route boilerplate, test expectations, etc.), so it does not move and a new copy goes
-    unnoticed (on 2026-12-04, in a TypeScript monorepo of about 73,000 lines, most of the 210 were of
-    that kind). The raw count is kept too.
-    Adding to jscpd's ignore to lower the number is rejected, to hold to the policy above of creating
-    no pressure to lower the number by adding excludes; a ledger decision differs from an ignore in
-    that it goes into the PR with its reason, gets reviewed, and expires when the code changes.
+    Only exact detector pairs linked to a live decision suppress a seed. Legacy records
+    without evidence remain visible for review, and adoption never masks a recurrence.
+    This changes the undecided series. Compare only rows with the same matching version.
 
     `seeds` lists the undecided pairs in descending token count, up to SEED_LIMIT, and is passed to
     lens 1 of the scan. Passing handled pairs would make it decide on already-decided candidates
@@ -1670,6 +1722,7 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     """
     measure = ctx.config["measure"]
     result: dict = {"label": args.label, "clones": None, "undecided": None, "duplicatedLines": None}
+    evidence = []
     out_dir = tempfile.mkdtemp(prefix="dedupe-jscpd-")
     try:
         report = None
@@ -1712,17 +1765,26 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
             result["clones"] = clones if isinstance(clones, int) else len(duplicates)
             lines = total.get("duplicatedLines")
             result["duplicatedLines"] = lines if isinstance(lines, int) else None
-            judged = judged_file_lists(ctx.ledger)
-            pairs = [clone_pair(ctx, dup) for dup in duplicates]
-            undecided = [pair for pair in pairs if not pair_judged(pair[1], pair[3], judged)]
+            judged = judged_clones(ctx.ledger)
+            undecided = []
+            for dup in duplicates:
+                pair = clone_pair(ctx, dup)
+                ends = sorted([f"{pair[1]}:{pair[2]}", f"{pair[3]}:{pair[4]}"])
+                key = clone_key(ends, dup.get("fragment"))
+                if key:
+                    evidence.append([*ends, key])
+                if key not in judged:
+                    undecided.append(pair)
             result["undecided"] = len(undecided)
             result["seeds"] = clone_seeds(ctx, undecided, args.changed_since)
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
 
-    state = ctx.state
+    state = ctx.fresh_state()
     result["recorded"] = False
     if state and state.get("startedAt"):
+        if args.label == "before":
+            state["cloneEvidence"] = evidence
         state.setdefault("jscpd", {"before": None, "after": None})
         state["jscpd"][args.label] = {"clones": result["clones"], "undecided": result["undecided"],
                                       "duplicatedLines": result["duplicatedLines"]}
@@ -1732,34 +1794,24 @@ def cmd_measure(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
-def judged_file_lists(ledger: dict) -> list:
-    """The list of location files, duplicates included, for each record the ledger has already handled.
-
-    Items are those in JUDGED_ITEM_STATUSES; decisions not to consolidate are the active ones.
-    """
-    lists = [[strip_line(loc) for loc in item.get("locations") or []]
-             for item in ledger["items"] if item.get("status") in JUDGED_ITEM_STATUSES]
-    lists += [[strip_line(loc) for loc in record.get("locations") or []]
-              for record in ledger["kept"] if record.get("status") == "active"]
-    return lists
+def clone_key(ends: list, fragment: str | None) -> str | None:
+    """Bind a decision to both start positions and the actual fragment. Drift merits review."""
+    if not isinstance(fragment, str) or not fragment.strip():
+        return None
+    return hashlib.sha256(json.dumps([sorted(ends), fragment]).encode()).hexdigest()
 
 
-def pair_judged(first: str, second: str, judged: list) -> bool:
-    """Whether a single record has both files of a duplicate pair among its locations.
+def matched_clones(ctx: Context, locations: list) -> list:
+    # Never save source text to the ledger. Missing evidence means no automatic suppression.
+    evidence = (ctx.fresh_state() or {}).get("cloneEvidence", [])
+    known = {loc.removeprefix("./") for loc in locations}
+    return sorted({key for a, b, key in evidence if a in known and b in known})
 
-    Matching is per file. Line numbers shift with edits, so matching by line would raise the
-    undecided count even when no new copy exists, and the number would lose its meaning. In exchange,
-    a new copy that lands between the files of an already judged pair is not counted as undecided
-    (a known trade-off). A pair within one file is covered only by a record that lists that file two
-    or more times (a decision about a different file does not cover it).
-    """
-    for files in judged:
-        if first == second:
-            if files.count(first) >= 2:
-                return True
-        elif first in files and second in files:
-            return True
-    return False
+
+def judged_clones(ledger: dict) -> set:
+    records = [i for i in ledger["items"] if i["status"] in JUDGED_ITEM_STATUSES]
+    records.extend(k for k in ledger["kept"] if k["status"] == "active")
+    return {key for record in records for key in record.get("cloneKeys", [])}
 
 
 def clone_pair(ctx: Context, dup: dict) -> tuple:
@@ -2043,6 +2095,27 @@ def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def outcomes(items: list, run_id: str) -> dict:
+    """Gross historical counts and observed follow-ups. Unreviewed adoptions remain unknown."""
+    done = [i for i in items if i["status"] == "done"]
+    def group(field):
+        result = {}
+        for item in done:
+            bucket = result.setdefault(str(item[field]), {"adopted": 0, "sitesReduced": 0})
+            bucket["adopted"] += 1
+            bucket["sitesReduced"] += sites_reduced(item)
+        return result
+
+    return {
+        "byPriority": group("priority"), "byLens": group("lens"),
+        "missingCounts": sum(i.get("sitesBefore") is None for i in done),
+        "newRecurrences": sum(bool(i.get("recurrenceOf")) and i.get("createdRun") == run_id for i in items),
+        "reviews": {status: sum(r["outcome"] == status and r.get("run") == run_id
+                                for i in done for r in i.get("reviews", []))
+                    for status in ("maintained", "retired")},
+    }
+
+
 def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     state = ctx.fresh_state() or {}
     if not state:
@@ -2067,6 +2140,8 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
         "runId": run_id,
         "mode": args.mode,
         "baseSha": base_sha,
+        "outcomes": outcomes(items, run_id),
+        "cloneMatching": "fragment-starts-v1",
         "durationMin": elapsed_minutes(ctx, state) if timed else None,
         "scan": {
             "mode": scan_kind,
@@ -2201,6 +2276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--impact", required=True)
     p.add_argument("--status", choices=("open", "needs-decision"), default="open")
     p.add_argument("--reason")
+    p.add_argument("--recurrence-of", help="ID of the earlier adoption")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("add-finding", parents=[common], help="add a non-duplication finding")
@@ -2225,6 +2301,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch")
     p.add_argument("--issue", type=int)
     p.add_argument("--attempt", action="store_true")
+    p.add_argument("--outside-pr", type=int, help="record an already merged outside PR")
+    p.add_argument("--target", help="shared implementation, e.g. src/prices.py#total")
+    p.add_argument("--review", choices=("maintained", "retired"), help="outcome of a follow-up inspection")
     p.add_argument("--sites-before", type=int, help="number of sites before consolidation (required when setting pr-open)")
     p.add_argument("--sites-after", type=int, help="number of sites after consolidation (required when setting pr-open)")
     p.set_defaults(func=cmd_set)
