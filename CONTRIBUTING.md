@@ -6,6 +6,10 @@
 python3 -m unittest discover -s tests -v
 ```
 
+Also run `python3 -B -m unittest discover -s evaluation/project` and
+`python3 -B evaluation/probe.py evaluation/project`. Keep the external probe independent
+of candidate edits. See [the protocol](docs/evaluation.md) before making quality claims.
+
 The tests need only Python and Git. They create temporary repositories and do not use the
 network. CI runs the same command on Python 3.9 and 3.12.
 

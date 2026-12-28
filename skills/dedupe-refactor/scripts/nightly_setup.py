@@ -159,7 +159,9 @@ def generic_contents(skill_dir: Path) -> dict[str, str]:
             missing.append(str(p))
             continue
         text = p.read_text(encoding="utf-8")
-        out[name] = strip_frontmatter(text) if name == "procedure.md" else text
+        if name == "procedure.md":
+            text = strip_frontmatter(text).replace("[nightly.md](nightly.md)", "[runbook.md](runbook.md)")
+        out[name] = text
     if missing:
         raise SystemExit(f"skill files not found: {missing}")
     return out
@@ -196,7 +198,11 @@ def detect_base_branch(root: Path) -> str | None:
     ref = git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
     if ref and "/" in ref:
         return ref.split("/", 1)[1]
-    return git(root, "branch", "--show-current") or None
+    # Setup normally runs on a topic branch. Never assume that branch is the merge target.
+    current = git(root, "branch", "--show-current")
+    candidates = [name for name in ("main", "master")
+                  if current == name or git(root, "rev-parse", "--verify", f"refs/heads/{name}")]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def package_manager(root: Path) -> str:
@@ -235,11 +241,11 @@ def ignore_status(root: Path) -> dict[str, bool | None]:
     return out
 
 
-def run_checks(root: Path, is_git: bool, gates: list[dict[str, str]]) -> str | None:
+def run_checks(root: Path, is_git: bool, gates: list[dict[str, str]], base: str | None) -> str | None:
     print("== checks")
     note("ok" if is_git else "ng", f"Git repository: {root}" if is_git else f"not a Git repository: {root}")
-    base = detect_base_branch(root) if is_git else None
-    note("ok" if base else "warn", f"base branch: {base or 'unknown (main is assumed)'}")
+    base = base or (detect_base_branch(root) if is_git else None)
+    note("ok" if base else "warn", f"base branch: {base or 'unknown (supply --base)'}")
     for tool in ["python3", "npx", "gh"]:
         note("ok" if shutil.which(tool) else "warn", f"{tool}: {'found' if shutil.which(tool) else 'not found'}")
     deployed = (root / TARGET_REL / VENDOR_FILE).is_file()
@@ -364,7 +370,7 @@ def edited_files(target: Path, contents: dict[str, str], recorded: dict[str, str
     return edited
 
 
-def update(root: Path, skill_dir: Path, force: bool) -> int:
+def update(root: Path, skill_dir: Path, force: bool, check_only: bool = False) -> int:
     """Replace the generic files and vendor.json. Accepts a vendor.json of schema 1 or 2."""
     target = root / TARGET_REL
     vendor = read_json(target / VENDOR_FILE)
@@ -381,6 +387,14 @@ def update(root: Path, skill_dir: Path, force: bool) -> int:
         print(f"error: {edited} in {target} differ from {VENDOR_FILE} or are not recorded in it "
               f"(edited or added by hand?); {REFUSAL_HINT}", file=sys.stderr)
         return 1
+    if check_only:
+        print("== update preview (no writes)")
+        for name, text in contents.items():
+            path = target / name
+            if not path.is_file() or path.read_bytes() != text.encode("utf-8"):
+                note("replace" if path.exists() else "create", name)
+        note("check", "vendor.json will be refreshed if needed")
+        return 0
     print("== files")
     for name, text in contents.items():
         write_if_changed(target / name, text)
@@ -410,6 +424,7 @@ def print_next_steps(root: Path, script: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", help="target base branch for a new deployment")
     ap.add_argument("--repo", help="target repository (default: the current directory)")
     ap.add_argument("--skill-dir", help="dedupe-refactor skill directory (default: the parent of scripts/)")
     ap.add_argument("--gates", help="comma-separated gate commands (default: lint/typecheck/test from package.json)")
@@ -433,10 +448,14 @@ def main(argv: list[str] | None = None) -> int:
         if not is_git:
             print(f"error: {root} is not a Git repository", file=sys.stderr)
             return 1
-        return update(root, skill_dir, a.force)
+        return update(root, skill_dir, a.force, a.check_only)
 
     gates = parse_gates(a.gates) if a.gates else detect_gates(root)
-    base = run_checks(root, is_git, gates)
+    base = run_checks(root, is_git, gates, a.base)
+    if is_git and not (root / TARGET_REL / "config.json").exists():
+        if not base or base.startswith("-") or git(root, "check-ref-format", "--branch", base) != base:
+            print("error: supply a valid target branch with --base", file=sys.stderr)
+            return 1
     if a.check_only:
         return 0
     if not is_git:

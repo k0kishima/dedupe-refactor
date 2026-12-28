@@ -326,6 +326,28 @@ class NightlySetupTest(unittest.TestCase):
             commands.append(parser.parse_args(shlex.split(args)).command)  # exits on an unknown option
         self.assertEqual(commands, ["list", "preflight", "set", "record-run", "set"])
 
+    def test_update_preview_never_writes_even_with_force(self) -> None:
+        self.make_schema_1_deployment()
+        (self.target / "ledger.py").write_text("custom")
+        old = self.snapshot()
+        self.assertEqual(self.run_setup("--update", "--check-only")[0], 1)
+        rc, out, _ = self.run_setup("--update", "--check-only", "--force")
+        self.assertEqual(rc, 0)
+        self.assertIn("ledger.py", out)
+        self.assertEqual(self.snapshot(), old)
+
+    def test_topic_branch_needs_an_unambiguous_base(self) -> None:
+        git(self.repo, "checkout", "-qb", "setup/topic")
+        self.assertEqual(self.run_setup()[0], 1)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.run_setup("--base", "trunk")[0], 0)
+        self.assertEqual(self.config()["baseBranch"], "trunk")
+
+    def test_deployed_procedure_links_to_its_sibling(self) -> None:
+        (self.skill / "SKILL.md").write_text(SKILL_MD + "[nightly.md](nightly.md)")
+        self.run_setup()
+        self.assertIn("[runbook.md](runbook.md)", (self.target / "procedure.md").read_text())
+
     def test_check_only_writes_nothing(self) -> None:
         rc, out, _ = self.run_setup("--check-only")
         self.assertEqual(rc, 0)

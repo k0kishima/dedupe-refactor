@@ -1,8 +1,6 @@
 # Duplicate-code maintenance
 
-This directory holds the ledger of an ongoing effort to remove duplicated code from this repository,
-plus a copy of the procedure and script that maintain it. The copies come from
-<https://github.com/k0kishima/dedupe-refactor>.
+This directory tracks duplication and decisions using [dedupe-refactor](https://github.com/k0kishima/dedupe-refactor).
 
 ## Files
 
@@ -35,20 +33,22 @@ Do not edit the copies by hand; the next update overwrites them. Do not edit `le
 
 ## Contributing
 
-Start from an `open` item with low priority. Unattended runs never implement those, so nobody will
-overtake you; high and medium items may be implemented by the next run.
+Look for low priority work. Automatic runs skip it, but other contributors may be working on it.
+Check open PRs. Prefer a tested change in 1–3 files with an existing helper and no external setup.
+If nothing fits, suggest a new rule with two examples. Low priority does not imply easy.
 
 ```sh
 python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority low --format table
 ```
 
-- **Send code only.** Do not change any file in `.maintenance/dedupe/`; a maintainer updates the
-  ledger. Every ledger change touches the same counters and list ends, so it would leave you resolving
-  conflicts, and unattended runs act on the ledger's text, so only maintainers write it.
+- **Send code and tests only.** Leave `.maintenance/dedupe/` to maintainers. Parallel edits
+  conflict and unattended runs trust this directory.
 - **In the PR description**, give the item's ID (or say that it is not in the ledger) and the number
-  of places that implemented the same thing before and after your change.
+  of independent implementations before and after, including the shared definition.
+  Name its file and symbol, the reason these places must change together and tests you ran.
+  For example, two copies plus an existing helper become 3 → 1. Report recurrences by old ID.
 - `list` only reads. Do not run the other `ledger.py` commands; most of them write files.
-- Using the AI agent skill from the URL above is optional. Changes made by hand are just as welcome.
+- The skill is optional. Changes made by hand are just as welcome.
 - Before proposing something new, check it against the `declined` items and the `K-` decisions. If you
   disagree with one, open an issue saying why instead of sending a PR.
 
@@ -59,13 +59,17 @@ following there (`ledger.py` is short for `python3 .maintenance/dedupe/ledger.py
 
 ```sh
 ledger.py preflight --manual
-ledger.py set <ID> --status pr-open --commit <SHA> --branch <branch> --sites-before <N> --sites-after <M> --reason "outside PR #<number>"
+ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --branch <branch> --target "path#symbol" --sites-before <N> --sites-after <M>
 ledger.py record-run --mode manual --gates pass --scan-mode none
 ```
 
-If the change is not in the ledger, `add` it before `set`. Commit `ledger.json` and `runs.jsonl` and
+Use the merged SHA on base (squash commit if squashed). Verify counts, diff and checks.
+Replace `pass` with `unverified` if no checks ran. If missing, `add` the item before `set`
+(use `--recurrence-of` for a verified recurrence). Commit `ledger.json` and `runs.jsonl` and
 merge the branch; the next `preflight` turns the item into `done`. If you turn down the idea itself, not
 just that PR, record it with `ledger.py set <ID> --status declined --reason "<why>"` instead.
+For a rejected implementation leave the idea open. Merge ledger-only checkpoints too.
+See [the runbook](runbook.md) and [judgment criteria](procedure.md).
 
 Ledgers in pull requests from forks are never read automatically, whatever their branch is called.
 `preflight` only lists the open ones that use the nightly branch prefix, under `reconcile.ignoredPrs`.
