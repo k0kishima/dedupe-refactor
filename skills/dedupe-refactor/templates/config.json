@@ -1,8 +1,6 @@
 {
   "schema": 1,
   "baseBranch": "main",
-  "branchPrefix": "claude/nightly-dedupe-",
-  "gates": [],
   "scan": {
     "exclude": [
       "**/node_modules/**",
@@ -23,24 +21,6 @@
     ],
     "fullIntervalDays": 30,
     "incrementalMaxFiles": 80
-  },
-  "caps": {
-    "itemsPerRun": 8,
-    "minutes": 90,
-    "scanAgents": 5,
-    "issuesPerRun": 3,
-    "maxAttempts": 2,
-    "maxDeclinedStreak": 2
-  },
-  "restricted": [
-    "Adding or upgrading dependencies",
-    "DB schema or migrations",
-    "Public URLs or APIs"
-  ],
-  "issues": {
-    "mode": "needs-decision",
-    "label": "maintenance:dedupe",
-    "approveLabel": "maintenance:approved"
   },
   "measure": {
     "tool": "jscpd",

@@ -44,7 +44,7 @@ Run at least three independent trials per arm and report each trial, including f
 | C | Use the skill with a ledger, full scans |
 | D | Use the skill with a ledger, first full scan and then explicit incremental scans |
 
-For C and D set up locally with a test gate and use manual preflight with `--no-gh`.
+For C and D set up the ledger locally and start each round with `preflight` on a work branch.
 Apply the same approval policy to each table. Have a reviewer who cannot see the arm
 adjudicate proposals, count rejected ideas and approve at most one safe rule each round.
 Keep the resulting code and, where applicable, merge the ledger with it in the disposable

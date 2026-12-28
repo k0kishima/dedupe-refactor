@@ -1,6 +1,8 @@
 # Duplicate-code maintenance
 
 This directory tracks duplication and decisions using [dedupe-refactor](https://github.com/k0kishima/dedupe-refactor).
+Nothing here runs by itself: every change to the ledger is made by a person, or by an agent a person
+started, on a work branch that goes through review.
 
 ## Files
 
@@ -8,9 +10,9 @@ This directory tracks duplication and decisions using [dedupe-refactor](https://
 | --- | --- |
 | `ledger.json` | This repository's data: candidates, decisions and findings |
 | `runs.jsonl` | This repository's data: one line of figures per run |
-| `config.json`, `jscpd.json` | This repository's settings: quality gates, exclusions, limits, clone detection |
+| `config.json`, `jscpd.json` | This repository's settings: base branch, exclusions, clone detection |
 | `ledger.py` | Copy: the script that reads and writes the ledger |
-| `procedure.md`, `runbook.md` | Copy: the procedure and criteria, and the steps of an unattended run |
+| `procedure.md` | Copy: the procedure and the judgment criteria |
 | `README.md`, `LICENSE` | Copy: this guide and the license of the copies |
 | `vendor.json` | Where the copies came from (source, version, commit) and their SHA-256 |
 
@@ -20,7 +22,7 @@ Do not edit the copies by hand; the next update overwrites them. Do not edit `le
 ## Reading the ledger
 
 - `D-0001`: an **item**, a candidate for consolidation with a priority and a resolution approach
-  - `open`: not started
+  - `open`: not started; nothing implements it until someone approves it
   - `pr-open`: implemented, not yet confirmed to have reached the base branch
   - `needs-decision`: waiting for a maintainer's decision
   - `done`: adopted
@@ -33,7 +35,7 @@ Do not edit the copies by hand; the next update overwrites them. Do not edit `le
 
 ## Contributing
 
-Look for low priority work. Automatic runs skip it, but other contributors may be working on it.
+Look for low priority work; high and medium items are the likeliest to be in progress already.
 Check open PRs. Prefer a tested change in 1–3 files with an existing helper and no external setup.
 If nothing fits, suggest a new rule with two examples. Low priority does not imply easy.
 
@@ -42,7 +44,7 @@ python3 .maintenance/dedupe/ledger.py list --kind items --status open --priority
 ```
 
 - **Send code and tests only.** Leave `.maintenance/dedupe/` to maintainers. Parallel edits
-  conflict and unattended runs trust this directory.
+  conflict, and the ledger records what the maintainers decided.
 - **In the PR description**, give the item's ID (or say that it is not in the ledger) and the number
   of independent implementations before and after, including the shared definition.
   Name its file and symbol, the reason these places must change together and tests you ran.
@@ -58,9 +60,9 @@ After merging an outside PR, update your local base branch, create a work branch
 following there (`ledger.py` is short for `python3 .maintenance/dedupe/ledger.py`):
 
 ```sh
-ledger.py preflight --manual
-ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --branch <branch> --target "path#symbol" --sites-before <N> --sites-after <M>
-ledger.py record-run --mode manual --gates pass --scan-mode none
+ledger.py preflight
+ledger.py set <ID> --status pr-open --outside-pr <number> --commit <SHA> --target "path#symbol" --sites-before <N> --sites-after <M>
+ledger.py record-run --gates pass --scan-mode none
 ```
 
 Use the merged SHA on base (squash commit if squashed). Verify counts, diff and checks.
@@ -68,11 +70,9 @@ Replace `pass` with `unverified` if no checks ran. If missing, `add` the item be
 (use `--recurrence-of` for a verified recurrence). Commit `ledger.json` and `runs.jsonl` and
 merge the branch; the next `preflight` turns the item into `done`. If you turn down the idea itself, not
 just that PR, record it with `ledger.py set <ID> --status declined --reason "<why>"` instead.
-For a rejected implementation leave the idea open. Merge ledger-only checkpoints too.
-See [the runbook](runbook.md) and [judgment criteria](procedure.md).
-
-Ledgers in pull requests from forks are never read automatically, whatever their branch is called.
-`preflight` only lists the open ones that use the nightly branch prefix, under `reconcile.ignoredPrs`.
+For a rejected implementation leave the idea open. If an item became `done` but its code did not
+land, put it back with `ledger.py set <ID> --status open --reason "<what happened>"`.
+See the [procedure and judgment criteria](procedure.md).
 
 ## License
 
