@@ -16,6 +16,9 @@ flowchart LR
     Q -->|No| K["Leave them<br>apart"]
 ```
 
+“Yes” is not always enough. Code also stays apart when sharing it would need flags or weaken a test,
+or when there are only two places and no obvious shared form.
+
 Three real cases:
 
 | Found | Outcome |
@@ -96,8 +99,9 @@ python3 "$SETUP" --check-only  # show what was detected; write nothing
 python3 "$SETUP"               # write .maintenance/dedupe/
 ```
 
-Add `--base <branch>` if it cannot tell your base branch. The script does not commit or push; it
-prints the remaining steps.
+Add `--base <branch>` if it cannot tell your base branch. If you have a `.prettierignore` or
+`.eslintignore`, the script adds `.maintenance/` to it. It does not commit or push; it prints the
+remaining steps.
 
 The [guide](skills/dedupe-refactor/README.md) covers daily use, updates and reading the results.
 There is no unattended mode, but you can
