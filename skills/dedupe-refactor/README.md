@@ -138,6 +138,10 @@ Without gh the fallback sees remote branches but cannot import rejections. Revie
 report for incomplete feedback. Never run two agents in the same checkout. Run state lasts
 24 hours in temporary storage. Finish a manual run within that window.
 
+An approval label is consumed once. To approve another attempt after the item is held
+again, remove the label and let a run observe and save its absence before reapplying it.
+Approval never overrides restrictions, behavior checks or gate requirements.
+
 Each failed unattended implementation consumes one attempt and ends work on that item for
 the night. Merge the draft to preserve the count. At the cap the item needs human judgment.
 Review state-only PRs even after a scan with zero discoveries. Closing one loses its cursor

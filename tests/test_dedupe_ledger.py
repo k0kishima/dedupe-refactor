@@ -676,6 +676,34 @@ class NightlyCycleTest(LedgerTestCase):
         self.assertEqual(self.items()["D-0001"]["status"], "needs-decision")
         self.assertEqual(self.cli_json("pick"), [])
 
+    def test_delivery_checks_the_implementation_branch_and_protected_paths(self):
+        self.write_config(restricted=["src/b.py"])
+        self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("backlog")
+        run = self.start()
+        (self.work / "src/a.py").write_text("a = 3\n")
+        self.commit_all("share implementation")
+        self.cli_json("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a",
+                      "--commit", self.head(), "--branch", run["branch"], "--sites-before", "2", "--sites-after", "1")
+        self.cli_json("record-run", "--mode", run["mode"], "--gates", "pass")
+        self.assertEqual(self.cli("record-run", "--mode", run["mode"], "--gates", "pass")[0], 2)
+        self.commit_all("record")
+        self.assertEqual(self.cli_json("delivery"), {"publish": True, "ledgerOnly": False})
+        (self.work / "src/b.py").write_text("b = 3\n")
+        self.commit_all("changed restricted destination")
+        self.assertEqual(self.cli("delivery")[0], 1)
+
+    def test_approval_label_cannot_reset_attempts_forever(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="needs-decision", issue=12)])
+        self.commit_all("waiting")
+        self.set_gh(issues={"12": {"state": "OPEN", "labels": [{"name": "maintenance:approved"}]}})
+        self.assertEqual(self.preflight()["reconcile"]["reopened"], ["D-0001"])
+        for _ in range(2):
+            self.cli_json("set", "D-0001", "--attempt")
+        self.commit_all("approval used up")
+        self.assertEqual(self.preflight()["reconcile"]["reopened"], [])
+        self.assertEqual(self.cli_json("pick"), [])
+
     def test_delivery_refuses_failed_final_gate(self):
         self.write_ledger(dedupe_ledger.empty_ledger())
         self.commit_all("new ledger")
@@ -1220,6 +1248,8 @@ class SitesTest(LedgerTestCase):
 
         self.assertEqual(row["totals"]["sitesReduced"], 2)
         # site counts can be added later to an item that had none
+        self.commit_all("first run")
+        self.preflight()
         self.cli_json("set", "D-0002", "--sites-before", "2", "--sites-after", "1")
         row = self.cli_json("record-run", "--mode", "drain", "--gates", "pass")
         self.assertEqual(row["totals"]["sitesReduced"], 3)

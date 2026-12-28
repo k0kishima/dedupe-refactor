@@ -970,7 +970,11 @@ def reconcile_issues(ctx: Context, ledger: dict, run_id: str, result: dict) -> N
         elif state == "CLOSED" and reason == "COMPLETED":
             item["status"] = "done"
             result["done"].append(item["id"])
-        elif state == "OPEN" and approve in labels:
+        elif state == "OPEN" and approve not in labels and item.get("approvalConsumed"):
+            # A persistent label must not reset the attempt cap on every subsequent night.
+            item.pop("approvalConsumed")
+        elif state == "OPEN" and approve in labels and not item.get("approvalConsumed"):
+            item["approvalConsumed"] = True
             item["status"] = "open"
             item["attempts"] = 0
             item["reason"] = None
@@ -1834,7 +1838,7 @@ def clone_seeds(ctx: Context, pairs: list, since: str | None) -> list:
 
 
 def cmd_issue_candidates(ctx: Context, args: argparse.Namespace) -> int:
-    if ctx.config["issues"]["mode"] == "off":
+    if ctx.config["issues"]["mode"] == "off" or not ctx.config["gates"]:
         emit([])
         return 0
     state = ctx.fresh_state()
@@ -1898,7 +1902,7 @@ def render_issue(ctx: Context, record_id: str) -> str:
         "How this issue is closed goes straight back into the ledger, and the next run follows it.",
         "",
         "- **Close as not planned** → declined. This duplication will not be proposed again",
-        f"- **`{approve}` label added** → the next run implements it automatically",
+        f"- **`{approve}` label added** → allow one recheck under current restrictions and gates",
         "- **Close as completed** → the ledger records it as done",
         "",
         f"<!-- dedupe-ledger: {record_id} -->",
@@ -2080,6 +2084,11 @@ def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
     if not rows or rows[-1].get("runId") != state["runId"]:
         raise EnvError("missing record for this run")
     row = rows[-1]
+    errors = validate_ledger(ctx.ledger)
+    if errors:
+        raise EnvError("invalid ledger: " + "; ".join(errors))
+    if row["mode"] != state["mode"]:
+        raise EnvError("recorded mode differs from preflight")
     if row["gates"] not in ("pass", "baseline-same", "unverified"):
         raise EnvError("new gate failures remain; do not push")
     paths = set(ctx.git("diff", "--name-only", "-z", "--no-renames", state["baseSha"], "HEAD").stdout.split("\0"))
@@ -2088,8 +2097,17 @@ def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
     code = paths - {ledger_path, ctx.rel("runs.jsonl")}
     if restricted_paths(ctx, sorted(code)) or any(p.startswith(ctx.rel_dir + "/") for p in code):
         raise EnvError("restricted or protected maintenance paths changed")
+    implemented = pr_open_items(ctx)
+    if bool(code) != bool(implemented):
+        raise EnvError("implementation and pr-open entries must travel together")
+    for item in implemented:
+        sha = item.get("commit") or ""
+        if (item.get("priority") not in ("high", "medium") or item.get("branch") != state["branch"]
+                or not re.fullmatch(r"[a-fA-F0-9]{7,64}", sha) or not ctx.is_ancestor(sha)
+                or ctx.is_ancestor(sha, state["baseSha"])):
+            raise EnvError(f"{item['id']} needs an eligible implementation commit on this run's branch")
     if code and (not ctx.config["gates"] or row["gates"] == "unverified"
-                 or state["mode"] == "checkpoint" or not pr_open_items(ctx) or ledger_path not in paths):
+                 or state["mode"] == "checkpoint" or ledger_path not in paths):
         raise EnvError("implementation requires gates and its ledger entries")
     emit({"publish": ledger_path in paths, "ledgerOnly": not code})
     return 0
@@ -2098,7 +2116,8 @@ def cmd_delivery(ctx: Context, args: argparse.Namespace) -> int:
 def outcomes(items: list, run_id: str) -> dict:
     """Gross historical counts and observed follow-ups. Unreviewed adoptions remain unknown."""
     done = [i for i in items if i["status"] == "done"]
-    def group(field):
+
+    def group(field: str) -> dict:
         result = {}
         for item in done:
             bucket = result.setdefault(str(item[field]), {"adopted": 0, "sitesReduced": 0})
@@ -2121,6 +2140,8 @@ def cmd_record_run(ctx: Context, args: argparse.Namespace) -> int:
     if not state:
         raise EnvError("record-run requires a fresh preflight")
     scan_kind = run_scan_kind(state, args)
+    if any(row.get("runId") == state["runId"] for row in read_runs(ctx)):
+        raise UsageError("this run is already recorded; start a new run with preflight")
     ledger = ctx.ledger
     run_id = ctx.run_id
     items = ledger["items"]
