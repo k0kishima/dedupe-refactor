@@ -191,6 +191,12 @@ class LedgerTestCase(unittest.TestCase):
             self.git("switch", "-qc", "audit-" + self.head()[:10])
         return self.cli_json("preflight", *args, now=now)
 
+    def implement(self):
+        (self.work / "src/a.py").write_text("a = 42\n")
+        self.git("add", "src/a.py")
+        self.git("commit", "-qm", "share rule")
+        return self.head()
+
     def land_run(self):
         """Finish a test run, then advance the disposable base for the next run."""
         if dedupe_ledger.Context(str(self.dir), NOW).fresh_state():
@@ -318,8 +324,10 @@ class ItemCommandTest(LedgerTestCase):
                 self.assertEqual(code, 2)
         self.assertEqual((self.dir / "ledger.json").read_text(), before)
 
-        item = self.cli_json("set", "D-0002", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234",
-                             "--branch", PREFIX + "20261205", "--sites-before", "3", "--sites-after", "1")
+        self.commit_all("backlog")
+        self.preflight()
+        item = self.cli_json("set", "D-0002", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement(),
+                             "--sites-before", "3", "--sites-after", "1")
         self.assertEqual(item["status"], "pr-open")
         item = self.cli_json("set", "D-0002", "--status", "open")
         self.assertEqual((item["branch"], item["commit"]), (None, None))
@@ -592,7 +600,7 @@ class UndecidedClonesTest(LedgerTestCase):
         self.cli_json(*args)
         self.assertEqual(self.measure("--label", "after")["undecided"], 2)
         self.cli_json("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule",
-                      "--commit", self.head(), "--branch", "topic", "--sites-before", "2", "--sites-after", "1")
+                      "--commit", self.implement(), "--sites-before", "2", "--sites-after", "1")
         self.land_run()
         self.preflight()
         self.assertEqual(self.measure("--label", "before")["undecided"], 3)
@@ -618,8 +626,10 @@ class SitesTest(LedgerTestCase):
 
     def test_pr_open_needs_valid_site_counts(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001")])
+        self.commit_all("backlog")
+        self.preflight()
         before = (self.dir / "ledger.json").read_text()
-        base = ["set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234", "--branch", "refactor/x"]
+        base = ["set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement()]
         for extra in ([], ["--sites-before", "3"], ["--sites-before", "2", "--sites-after", "2"],
                       ["--sites-before", "1", "--sites-after", "0"],
                       ["--sites-before", "3", "--sites-after", "-1"]):
@@ -772,7 +782,7 @@ class OutsideTest(LedgerTestCase):
         self.git("rm", "src/a.py")
         self.commit_all("move to b")
         sha = self.head()
-        args = ("set", "D-0001", "--status", "pr-open", "--branch", "outside", "--sites-before", "2",
+        args = ("set", "D-0001", "--status", "pr-open", "--branch", "record", "--sites-before", "2",
                 "--sites-after", "1", "--target", "src/b.py#rule", "--outside-pr", "12")
         self.assertEqual(self.cli(*args, "--commit", sha)[0], 2)
         self.git("checkout", "-qb", "record")
@@ -848,7 +858,7 @@ class ManualRunTest(LedgerTestCase):
         self.commit_all("items")
         self.git("checkout", "-q", "-b", "refactor/dedupe-b")
         self.preflight("--manual")
-        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", "abc1234",
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#rule", "--commit", self.implement(),
                 "--branch", "refactor/dedupe-b", "--sites-before", "2", "--sites-after", "1")
 
         code, _ = self.cli(*args)
@@ -857,6 +867,41 @@ class ManualRunTest(LedgerTestCase):
 
         self.assertEqual(item["status"], "pr-open")
         self.assertEqual(item["reason"], "approved in the table: keep the public API type names")
+
+    def test_only_reconciliation_adopts_and_implementation_needs_real_code(self):
+        self.update_ledger(nextId=3, items=[make_item("D-0001", status="needs-decision"),
+                                           make_item("D-0002", status="pr-open")])
+        for item in ("D-0001", "D-0002"):
+            self.assertEqual(self.cli("set", item, "--status", "done")[0], 2)
+        self.commit_all("items")
+        start = self.preflight()
+        self.commit_all("only reconciliation")
+        ledger_only = self.head()
+        sha = self.implement()
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a",
+                "--sites-before", "2", "--sites-after", "1", "--commit")
+        for invalid in ("nope", "abcd1234", start["base"]["sha"], ledger_only):
+            self.assertEqual(self.cli(*args, invalid, "--reason", "approved")[0], 2)
+        self.assertEqual(self.cli(*args, sha, "--reason", "   ")[0], 2)
+        self.assertEqual(self.cli(*args, sha, "--reason", "approved", "--branch", "other")[0], 2)
+        self.cli_json(*args, sha, "--reason", "approved")
+        self.assertEqual(self.cli("set", "D-0001", "--commit", "nope")[0], 2)
+        self.assertEqual(self.cli("set", "D-0001", "--status", "done")[0], 2)
+        self.assertEqual(self.cli("set", "D-0001", "--status", "declined", "--reason", "  ")[0], 2)
+        self.land_run()
+        self.git("switch", "-qc", "other")
+        item = self.cli_json("set", "D-0001", "--status", "pr-open")
+        self.assertEqual(item["branch"], start["branch"])
+
+    def test_outside_approval_preserves_the_human_decision(self):
+        self.update_ledger(nextId=2, items=[make_item("D-0001", status="needs-decision")])
+        self.commit_all("hold")
+        self.preflight()
+        args = ("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a", "--outside-pr", "8",
+                "--sites-before", "2", "--sites-after", "1", "--commit", self.head())
+        self.assertEqual(self.cli(*args)[0], 2)
+        item = self.cli_json(*args, "--reason", "approved unchanged API")
+        self.assertEqual((item["pr"], item["reason"]), (8, "approved unchanged API"))
 
     def test_record_run_manual_takes_scan_kind_from_set_scan(self):
         # On 2026-12-05, in a TypeScript monorepo of about 73,000 lines, scan.mode was recorded as null
@@ -1114,7 +1159,7 @@ class CorrectionTest(LedgerTestCase):
         self.preflight()
 
         item = self.cli_json("set", "D-0001", "--status", "pr-open", "--target", "src/a.py#a",
-                             "--commit", "abc1234", "--sites-before", "2", "--sites-after", "1")
+                             "--commit", self.implement(), "--sites-before", "2", "--sites-after", "1")
 
         self.assertEqual(item["branch"], "refactor/dedupe-b")
 

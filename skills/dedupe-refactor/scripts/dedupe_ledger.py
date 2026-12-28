@@ -132,8 +132,8 @@ JUDGED_ITEM_STATUSES = ("open", "pr-open", "declined", "withdrawn", "needs-decis
 # real adoption is not this case: record it as a new item with `add --recurrence-of`.
 TRANSITIONS = {
     "open": ("pr-open", "needs-decision", "stale", "declined", "withdrawn"),
-    "pr-open": ("open", "done", "declined"),
-    "needs-decision": ("open", "pr-open", "declined", "done", "stale"),
+    "pr-open": ("open", "declined"),
+    "needs-decision": ("open", "pr-open", "declined", "stale"),
     "declined": ("open",),
     "withdrawn": ("open",),
     "stale": ("open",),
@@ -1048,7 +1048,7 @@ def cmd_add(ctx: Context, args: argparse.Namespace) -> int:
     locations = split_csv(args.locations)
     if not locations:
         raise UsageError("--locations needs at least one location")
-    if args.status == "needs-decision" and not args.reason:
+    if args.status == "needs-decision" and not (args.reason or "").strip():
         raise UsageError("adding with needs-decision requires --reason")
     ledger = ctx.ledger
     item_id = _allocate(ledger["items"], "", "D", "nextId", ledger)
@@ -1204,6 +1204,27 @@ def check_outside_pr(ctx: Context, args: argparse.Namespace) -> None:
                          "(update the base, cut a new work branch and run preflight again)")
 
 
+def check_implementation(ctx: Context, args: argparse.Namespace) -> None:
+    """Check the original commit before squash can replace it. Only reconcile confirms adoption."""
+    state = ctx.fresh_state()
+    if not state or not state["branch"] or state["branch"] == ctx.config["baseBranch"]:
+        raise UsageError("pr-open requires preflight on this work branch")
+    if args.branch is None:
+        args.branch = state["branch"]
+    if args.branch != state["branch"]:
+        raise UsageError("--branch must name the current branch carrying the ledger row")
+    if args.outside_pr is not None:
+        return  # check_outside_pr verified the merged commit on base
+    if not re.fullmatch(r"[a-fA-F0-9]{7,64}", args.commit or ""):
+        raise UsageError("pr-open requires --commit with the implementation SHA")
+    if not ctx.is_ancestor(args.commit) or ctx.is_ancestor(args.commit, state["baseSha"]):
+        raise UsageError("--commit must be on this branch and not already on the preflight base")
+    paths = ctx.git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z",
+                    args.commit).stdout.split("\0")
+    if not any(p and not p.startswith(ctx.rel_dir + "/") for p in paths):
+        raise UsageError("--commit must include changes outside the ledger directory")
+
+
 def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     """Update an item. Findings (F-) accept only --issue and --status open|issue|closed.
     Decisions (K-) are passed to set_kept.
@@ -1236,13 +1257,10 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     is required because an optional field gets forgotten and the total silently comes out small. Site
     counts can also be added to an already adopted item later.
     """
+    if args.reason is not None and not args.reason.strip():
+        raise UsageError("--reason must not be blank")
     if args.outside_pr is not None:
         check_outside_pr(ctx, args)
-        args.reason = f"outside PR #{args.outside_pr}"
-    if args.status == "pr-open" and args.branch is None:
-        # The branch that carries this ledger row to the base: the one being worked on. That holds
-        # for an outside PR too, where the code came from someone else's branch.
-        args.branch = ctx.git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() or None
     if (args.target or args.review) and not ITEM_ID_RE.match(args.id):
         raise UsageError("--target and --review apply only to items")
     if KEPT_ID_RE.match(args.id):
@@ -1263,10 +1281,14 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     item = item_by_id(ctx, args.id)
     current = item.get("status")
     target = args.status
+    if (args.commit is not None or args.branch is not None) and not (target == "pr-open" and current != target):
+        raise UsageError("--branch and --commit are only set when entering pr-open")
     if args.outside_pr is not None:
         if current not in ("open", "stale", "needs-decision"):
             raise UsageError("outside adoption requires an open, stale or needs-decision item")
         item["pr"] = args.outside_pr
+        if current != "needs-decision" and args.reason is None:
+            args.reason = f"outside PR #{args.outside_pr}"
     if args.review:
         if current != "done" or not args.reason or not args.reason.strip():
             raise UsageError("--review needs a done item and --reason with verification evidence")
@@ -1288,16 +1310,17 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         outside_stale = current == "stale" and args.outside_pr is not None
         if not outside_stale and target not in TRANSITIONS.get(current, ()):
             raise UsageError(f"{args.id}: {current} to {target} is not an allowed transition")
-        if target == "pr-open" and not (args.commit and args.branch):
-            raise UsageError("pr-open requires --commit (and --branch when HEAD is detached)")
+        if target == "pr-open":
+            check_implementation(ctx, args)
+            item["implementedRun"] = ctx.run_id
         if target == "pr-open" and not item.get("target"):
             raise UsageError("pr-open requires --target (shared implementation)")
         if target == "pr-open" and not sites_given:
             raise UsageError("pr-open requires --sites-before and --sites-after (site counts before and after consolidation)")
         if target in ("needs-decision", "declined", "withdrawn") and not args.reason:
             raise UsageError(f"{target} requires --reason")
-        if current == "needs-decision" and target == "pr-open" and not args.reason:
-            raise UsageError("going from needs-decision to pr-open requires --reason (the human's approval)")
+        if current == "needs-decision" and target in ("pr-open", "open") and not args.reason:
+            raise UsageError("leaving needs-decision for implementation requires --reason (the human's approval)")
         if current == "done" and target == "open":
             if not args.reason or not args.reason.strip():
                 raise UsageError("reopening an adopted item requires --reason (why the adoption did not hold)")
@@ -1308,6 +1331,7 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
                 "sitesBefore": item.get("sitesBefore"), "sitesAfter": item.get("sitesAfter")})
             item.pop("reviews", None)
         if current in ("pr-open", "done") and target == "open":
+            item.pop("implementedRun", None)
             item["branch"] = None
             item["commit"] = None
             item["sitesBefore"] = None
@@ -1361,7 +1385,7 @@ def cmd_set_scan(ctx: Context, args: argparse.Namespace) -> int:
 def pr_open_items(ctx: Context) -> list:
     """Items set to pr-open in this run. Preflight reconciliation turns earlier pr-open items into done."""
     return [i for i in ctx.ledger["items"] if i.get("status") == "pr-open"
-            and i.get("updatedRun") == ctx.run_id]
+            and i.get("implementedRun") == ctx.run_id]
 
 
 def _report_name(ctx: Context, name: str) -> str:
