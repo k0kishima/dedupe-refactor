@@ -1225,6 +1225,19 @@ def check_implementation(ctx: Context, args: argparse.Namespace) -> None:
         raise UsageError("--commit must include changes outside the ledger directory")
 
 
+def cmd_unlink_recurrence(ctx: Context, args: argparse.Namespace) -> int:
+    """Correct a mistaken link before reopening its parent. A decline alone proves no mistake."""
+    item = item_by_id(ctx, args.id)
+    if not item.get("recurrenceOf") or not args.reason.strip():
+        raise UsageError("unlink-recurrence needs a linked item and a nonblank correction reason")
+    item.setdefault("removedRecurrences", []).append({
+        "run": ctx.run_id, "recurrenceOf": item["recurrenceOf"], "reason": args.reason})
+    item["recurrenceOf"] = None
+    ctx.save_ledger()
+    emit(item)
+    return 0
+
+
 def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
     """Update an item. Findings (F-) accept only --issue and --status open|issue|closed.
     Decisions (K-) are passed to set_kept.
@@ -1301,6 +1314,8 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
         item["target"] = args.target
     sites_given = (args.sites_before, args.sites_after) != (None, None)
     if sites_given:
+        if (target or current) not in ("done", "pr-open"):
+            raise UsageError("site counts belong to a pr-open or done item")
         if args.sites_after == 0:
             raise UsageError("count the shared implementation in the after total")
         problem = sites_error(args.sites_before, args.sites_after)
@@ -1326,11 +1341,13 @@ def cmd_set(ctx: Context, args: argparse.Namespace) -> int:
                 raise UsageError("reopening an adopted item requires --reason (why the adoption did not hold)")
             if any(other.get("recurrenceOf") == args.id for other in ctx.ledger["items"]):
                 raise UsageError(f"{args.id} has a recurrence linked to it; work on that item instead")
-            item.setdefault("reopened", []).append({
-                "run": ctx.run_id, "reason": args.reason, "commit": item.get("commit"),
-                "sitesBefore": item.get("sitesBefore"), "sitesAfter": item.get("sitesAfter")})
-            item.pop("reviews", None)
-        if current in ("pr-open", "done") and target == "open":
+            previous = {key: item.get(key) for key in
+                        ("branch", "commit", "pr", "target", "sitesBefore", "sitesAfter", "implementedRun")}
+            previous.update(run=ctx.run_id, reason=args.reason, previousReason=item.get("reason"),
+                            reviews=item.pop("reviews", []))
+            item.setdefault("reopened", []).append(previous)
+        if current in ("pr-open", "done") and target in ("open", "declined"):
+            item["pr"] = None
             item.pop("implementedRun", None)
             item["branch"] = None
             item["commit"] = None
@@ -1929,6 +1946,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sites-before", type=int, help="number of sites before consolidation (required when setting pr-open)")
     p.add_argument("--sites-after", type=int, help="number of sites after consolidation (required when setting pr-open)")
     p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("unlink-recurrence", parents=[common], help="correct a mistaken recurrence link")
+    p.add_argument("id")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_unlink_recurrence)
 
     p = sub.add_parser("set-scan", parents=[common], help="update the scan record")
     p.add_argument("--mode", choices=("full", "incremental"), required=True)

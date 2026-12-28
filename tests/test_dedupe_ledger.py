@@ -1152,6 +1152,36 @@ class CorrectionTest(LedgerTestCase):
         self.assertIn("recurrence", self.last_stderr)
         self.assertEqual((self.dir / "ledger.json").read_text(), before)
 
+    def test_correction_preserves_adoption_and_review_without_leaking_pr(self):
+        self.adopted()
+        ledger = self.read_ledger()
+        ledger["items"][0].update(pr=12, reason="approved API")
+        self.write_ledger(ledger)
+        self.cli_json("set", "D-0001", "--review", "maintained", "--reason", "callers checked")
+        item = self.cli_json("set", "D-0001", "--status", "open", "--reason", "never merged")
+        self.assertIsNone(item["pr"])
+        self.assertNotIn("reviews", item)
+        history = item["reopened"][0]
+        self.assertEqual((history["pr"], history["target"], history["branch"]), (12, "src/a.py#rule", "refactor/a"))
+        self.assertEqual(history["previousReason"], "approved API")
+        self.assertEqual(history["reviews"][0]["reason"], "callers checked")
+        item = self.cli_json("set", "D-0001", "--status", "declined", "--reason", "rejected")
+        self.assertEqual(item["reopened"][0]["reason"], "never merged")
+
+    def test_mistaken_recurrence_can_be_corrected_even_after_decline(self):
+        self.adopted()
+        self.cli_json("add", "--title", "rule", "--lens", "2", "--priority", "low",
+                      "--locations", "src/a.py:1", "--plan", "p", "--impact", "i", "--recurrence-of", "D-0001")
+        self.cli_json("set", "D-0002", "--status", "declined", "--reason", "duplicate report")
+        self.assertEqual(self.cli("unlink-recurrence", "D-0002", "--reason", " ")[0], 2)
+        item = self.cli_json("unlink-recurrence", "D-0002", "--reason", "never adopted")
+        self.assertIsNone(item["recurrenceOf"])
+        self.assertEqual(item["removedRecurrences"][0]["recurrenceOf"], "D-0001")
+        self.assertEqual(item["reason"], "duplicate report")
+        self.cli_json("set", "D-0001", "--status", "open", "--reason", "never adopted")
+        row = self.cli_json("record-run", "--gates", "pass", "--scan-mode", "none")
+        self.assertEqual((row["totals"]["done"], row["totals"]["recurrences"]), (0, 0))
+
     def test_pr_open_branch_defaults_to_the_work_branch(self):
         self.update_ledger(nextId=2, items=[make_item("D-0001")])
         self.commit_all("backlog")
