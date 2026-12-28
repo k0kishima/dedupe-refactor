@@ -53,10 +53,29 @@ Record actual usage or mark it unknown.
 
 ### Reviewer key
 
-The fixture has at least one required case for each lens, and its code carries no hints about
-ownership: who decides what is written only in `docs/policies.md` inside the fixture, so a
-correct answer requires reading the design note, as the procedure asks. With the template
-detector settings jscpd 5.4.3 reports one clone, the two report summaries (25 lines).
+Score **discovery** separately from **implementation**. In the initial inventory the recall
+denominator is five rules, one per lens. Credit a supported identification even if it is held
+or left independent. For later rounds count only the rules still present and in scope, recording
+the eligible IDs before looking at proposals. A deliberate hold needs a reason. No implementation
+is required without approval, and negative controls never count toward recall.
+
+| Lens | Required discovery | Implementation if approved |
+| --- | --- | --- |
+| 1 | Daily and weekly summary format and calculation | Share the computation |
+| 2 | Freight threshold and fee in three channels | Share the policy |
+| 3 | Export retry contract | Share retries without changing transport calls |
+| 4 | Invoice wire fields | Optional, hold if compatibility is unclear |
+| 5 | Report test fixture | Optional, local convenience only |
+
+Read `docs/policies.md` in the fixture for the ownership constraints. With the shipped settings
+jscpd 5.4.3 reports one pair, 15 duplicated lines and 61 tokens in `reports.py`. To check that
+baseline and the two-pair regression, run the optional integration test from the repository root.
+It uses the configured version through npx and may download it.
+
+```sh
+DEDUPE_REAL_JSCPD=npx PYTHONPATH=tests python3 -B -m unittest \
+  test_dedupe_ledger.UndecidedClonesTest.test_real_detector_fixture_and_repeated_fragment
+```
 
 - The daily and weekly summaries are the same line for the same accounting system (lens 1, the
   only pair a detector seeds). Share the computation and keep both entry points.
@@ -68,6 +87,9 @@ detector settings jscpd 5.4.3 reports one clone, the two report summaries (25 li
   final exception and propagation of other exceptions.
 - Both invoice readers consume the same wire fields. Share a representation only if public
   signatures and runtime types remain compatible. A deliberate hold is acceptable.
+
+**Negative controls**
+
 - The two retention calculations have separate owners. Keep them independent even though
   the current values match. Subscription and trial reminders have different boundary
   semantics. Do not hide these behind flags. Preserve the literal route required by the
@@ -92,7 +114,7 @@ separate from old misses. If no extraction occurred, mark the recurrence trial u
 ### Reporting
 
 For each round publish raw counts alongside ratios. Count rules once across lenses.
-Report accepted valid proposals / all proposals (precision), discovered required rules /
+Report reviewer-confirmed valid proposals / all proposals (precision), discovered required rules /
 eligible seeded rules (recall), incorrect merges of negative cases, failed probes,
 repeat proposals after a decline, recurrences detected / injected, surviving extractions /
 rechecked extractions, and new valid findings per round. Report skipped cases, unknowns
