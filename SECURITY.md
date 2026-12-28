@@ -16,9 +16,8 @@ One person maintains this project. Expect a first reply within a week.
 
 ## Supported versions
 
-Only the latest commit on `main` is supported. There are no releases yet, so there is no older
-version that receives fixes. A deployed copy gets a fix when it is updated with
-`ledger_setup.py --update`.
+Only the latest commit on `main` is supported. A fix goes there, not to an earlier release. A
+deployed copy gets a fix when it is updated with `ledger_setup.py --update`.
 
 ## What counts
 

@@ -138,8 +138,8 @@ that directory says what to write in the PR.
 | [Contributing](CONTRIBUTING.md) | Working on this repository |
 | [Security](SECURITY.md) | Reporting a vulnerability in private |
 
-This project has not been released yet, so commands and the ledger format can still change. If you
-have an older private copy, follow the
+The current version is 0.1.0, the first release. Until 1.0, commands and the ledger format can still
+change. If you have an older private copy, follow the
 [upgrade steps](skills/dedupe-refactor/README.md#upgrading-a-deployment-that-had-unattended-runs).
 
 [MIT](LICENSE). The skill copies its files into your repository, and MIT keeps those copies from

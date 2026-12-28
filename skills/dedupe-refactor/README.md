@@ -51,8 +51,8 @@ Every run is started by a person and stops for approval. There is no unattended 
    Restore missing ledger or history files from Git before setup. Even a forced refresh
    refuses a deployment missing either file.
    Verify the source commit and hashes in vendor.json even when VERSION has not changed.
-   VERSION names the first release and stays the same until then, so only the commit tells
-   two copies apart.
+   VERSION changes only at a release, so between releases only the commit tells two copies
+   apart.
 
 ## Where you approve
 
