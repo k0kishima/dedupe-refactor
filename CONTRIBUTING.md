@@ -35,6 +35,15 @@ CI runs all three, with `ruff format --check`. They cover the scripts and the te
 against Python 3.9, so it reports standard library APIs that are newer than the oldest supported
 version.
 
+Run this once per clone to have them run on every commit:
+
+```sh
+uv run pre-commit install
+```
+
+When a hook rewrites a file, the commit stops. Review the change, `git add` it and commit again. The
+hooks are a convenience and can be skipped; CI is what decides.
+
 ## Scripts
 
 - Use the standard library only, and keep the code working on Python 3.9. `dedupe_ledger.py` is
